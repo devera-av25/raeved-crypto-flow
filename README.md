@@ -17,7 +17,7 @@ There is no spot-trading path, no authenticated exchange client, and no live-ord
 5. Validate model output and require every AI-returned asset to be explicitly grounded in the source post.
 6. Normalize `$BMT`, `BMT/USDT`, and `BMTUSDT` into canonical `BMTUSDT` futures symbols.
 7. Convert bullish/bearish analysis into deterministic `LONG` / `SHORT` / `NONE` signals.
-8. Resolve every signal against **Binance USD-M Futures**, not Binance Spot.
+8. Resolve every signal against **Binance USD-M Futures**, never Binance Spot.
 9. Use the public futures premium-index endpoint for immediate **mark price** discovery and start a public mark-price WebSocket stream for dynamically discovered contracts.
 10. Record market outcomes at `+30s`, `+1m`, `+5m`, and `+15m`, including signals below the execution threshold.
 11. Record social-detection latency, AI latency, and post-to-mark-price latency.
@@ -35,7 +35,7 @@ REST:      https://fapi.binance.com
 WebSocket: wss://fstream.binance.com/ws
 ```
 
-Dynamic discovery checks the Binance USD-M Futures contract through:
+Dynamic discovery checks a Binance USD-M Futures contract through:
 
 ```text
 /fapi/v1/premiumIndex?symbol=<ASSET>USDT
@@ -66,9 +66,9 @@ Virtual account equity is:
 wallet balance + unrealized futures P&L
 ```
 
-Margin is reserved conceptually rather than treated like a spot purchase. `MAX_POSITION_PCT` and `MAX_ASSET_EXPOSURE_PCT` therefore represent **margin allocation limits**. Notional exposure scales with `PAPER_LEVERAGE`.
+Margin is reserved conceptually rather than treated like a spot purchase. `MAX_POSITION_PCT` and `MAX_ASSET_EXPOSURE_PCT` represent **margin allocation limits**. Notional exposure scales with `PAPER_LEVERAGE`.
 
-Example with:
+Example:
 
 ```text
 wallet equity        $100,000
@@ -106,7 +106,7 @@ ENTRY_MAX_DEVIATION_PCT=0.03
 NO_ENTRY_MAX_AGE_SECONDS=300
 ```
 
-That means a post may still be researched for up to one hour, but execution is stricter:
+A post may still be researched for up to one hour, but execution is stricter:
 
 - If an explicit `ENTRY` or entry zone exists, the current futures mark price must remain within the configured deviation from that zone.
 - If no explicit entry exists, the post can only execute while younger than `NO_ENTRY_MAX_AGE_SECONDS`.
@@ -137,24 +137,28 @@ post timestamp -> futures mark price ready
 
 ## Interactive research terminal
 
-The root page provides the experiment dashboard and runtime settings, including:
+The root page is futures-specific and includes:
 
-- Futures paper equity and P&L
+- Futures paper equity, wallet balance and P&L
+- Used margin and available margin
+- Gross and net notional exposure
+- Configured paper leverage
+- LONG/SHORT paper positions
 - Signals and futures paper fills
+- USD-M market coverage
 - 30s / 1m / 5m / 15m reaction statistics
 - Win rates, averages, medians, best/worst reactions
 - Signal-volume trend
 - Score-vs-return calibration
 - Source leaderboards
 - Event-type and score-band analytics
-- Open position analytics
 - Runtime watchlist, signal threshold, margin limits, fees/slippage, leverage, research-window and stale-entry controls
 
 The UI is self-contained HTML/CSS/JavaScript and requires no front-end build step.
 
 ## Runtime-configurable settings
 
-The backend supports validated hot updates for:
+Validated hot updates include:
 
 - Threads watchlist
 - Threads polling interval
@@ -205,6 +209,12 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
+For a futures-only experiment, use a separate database from earlier spot tests:
+
+```text
+DATABASE_PATH=./data/raeved-futures.db
+```
+
 Example:
 
 ```text
@@ -221,9 +231,11 @@ PAPER_FEE_RATE=0.001
 PAPER_SLIPPAGE_RATE=0.0005
 ENTRY_MAX_DEVIATION_PCT=0.03
 NO_ENTRY_MAX_AGE_SECONDS=300
-BINANCE_REST_BASE=https://fapi.binance.com
-BINANCE_WS_BASE=wss://fstream.binance.com/ws
+BINANCE_FUTURES_REST_BASE=https://fapi.binance.com
+BINANCE_FUTURES_WS_BASE=wss://fstream.binance.com/ws
 ```
+
+Old `BINANCE_REST_BASE` / `BINANCE_WS_BASE` spot values are intentionally ignored by the futures-only configuration.
 
 Do **not** commit `.env`.
 
@@ -235,7 +247,7 @@ uvicorn app.main:app --reload
 
 Open:
 
-- `http://localhost:8000/` — research terminal
+- `http://localhost:8000/` — futures research terminal
 - `http://localhost:8000/health` — runtime health
 - `http://localhost:8000/api/state` — current futures state/activity
 - `http://localhost:8000/api/analytics` — analytics payload
