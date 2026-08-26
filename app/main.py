@@ -2,7 +2,13 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 
+import truststore
 from fastapi import FastAPI
+
+# Python.org installs on macOS don't always use the same certificate store as
+# the operating system. Use the native trust store so HTTPS/WSS connections
+# honor certificates trusted by macOS (including managed-network CAs).
+truststore.inject_into_ssl()
 
 from .ai import DeepSeekAnalyzer
 from .config import get_settings
@@ -90,8 +96,10 @@ async def health() -> dict:
         'deepseek_configured': bool(settings.deepseek_api_key),
         'threads_provider': 'meta-official-api',
         'threads_configured': social.configured,
+        'threads_last_error': social.last_error,
         'market_provider': 'binance-public-websocket',
         'market_symbols_live': len(market.latest),
+        'market_symbols_expected': len(settings.symbols),
     }
 
 
