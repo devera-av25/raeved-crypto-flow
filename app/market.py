@@ -11,21 +11,20 @@ from .models import MarketSnapshot
 log = logging.getLogger(__name__)
 
 
-class BinancePublicPriceFeed:
-    """Read-only public Binance market data with dynamic symbol discovery.
+class BinanceFuturesPriceFeed:
+    """Read-only Binance USD-M Futures mark prices with dynamic discovery.
 
-    Configured symbols stream continuously over WebSocket. When an AI signal
-    references another asset, a public REST ticker lookup first verifies that
-    the pair exists and supplies an immediate price, then a WebSocket listener
-    is started so subsequent prices stay live. No account credentials or order
-    APIs are used.
+    Configured symbols stream continuously over the public mark-price WebSocket.
+    When an AI signal references another asset, the public USD-M premium-index
+    endpoint verifies that the futures contract exists and supplies an immediate
+    mark price. No Binance account, API key, or order endpoint is used.
     """
 
     def __init__(
         self,
         ws_base: str,
         symbols: list[str],
-        rest_base: str = 'https://api.binance.com',
+        rest_base: str = 'https://fapi.binance.com',
     ):
         self.ws_base = ws_base.rstrip('/')
         self.rest_base = rest_base.rstrip('/')
@@ -45,16 +44,11 @@ class BinancePublicPriceFeed:
             return
         self._tasks[symbol] = asyncio.create_task(
             self._listen(symbol),
-            name=f'binance-{symbol}',
+            name=f'binance-futures-{symbol}',
         )
 
     async def ensure_price(self, symbol: str) -> MarketSnapshot | None:
-        """Return a current price and start streaming newly discovered pairs.
-
-        Existing configured/live symbols use the latest WebSocket snapshot.
-        Unknown symbols are checked against Binance's public ticker endpoint;
-        unsupported pairs return ``None`` instead of creating a reconnect loop.
-        """
+        """Return a USD-M futures mark price and start streaming new contracts."""
 
         key = symbol.lower()
         current = self.get(key)
@@ -63,17 +57,17 @@ class BinancePublicPriceFeed:
 
         try:
             response = await self.client.get(
-                '/api/v3/ticker/price',
+                '/fapi/v1/premiumIndex',
                 params={'symbol': symbol.upper()},
             )
             if response.status_code in {400, 404}:
-                log.info('Binance pair unavailable for signal: %s', symbol.upper())
+                log.info('Binance USD-M futures contract unavailable: %s', symbol.upper())
                 return None
             response.raise_for_status()
             payload = response.json()
-            price = float(payload['price'])
+            price = float(payload['markPrice'])
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
-            log.exception('Public Binance ticker lookup failed for %s', symbol.upper())
+            log.exception('Public Binance USD-M mark-price lookup failed for %s', symbol.upper())
             return None
 
         snap = MarketSnapshot(
@@ -88,7 +82,9 @@ class BinancePublicPriceFeed:
         return snap
 
     async def _listen(self, symbol: str) -> None:
-        url = f'{self.ws_base}/{symbol}@trade'
+        # Binance USD-M mark-price stream. 1s cadence is enough for this
+        # research/paper system and avoids tying outcomes to spot availability.
+        url = f'{self.ws_base}/{symbol}@markPrice@1s'
         retry_seconds = 1
         while True:
             try:
@@ -99,12 +95,12 @@ class BinancePublicPriceFeed:
                         self.latest[symbol] = MarketSnapshot(
                             symbol=symbol.upper(),
                             price=float(payload['p']),
-                            event_time=datetime.fromtimestamp(payload['T'] / 1000, tz=timezone.utc),
+                            event_time=datetime.fromtimestamp(payload['E'] / 1000, tz=timezone.utc),
                         )
             except asyncio.CancelledError:
                 raise
             except Exception:
-                log.exception('Public price feed failed for %s', symbol)
+                log.exception('Public Binance USD-M mark-price feed failed for %s', symbol)
                 await asyncio.sleep(retry_seconds)
                 retry_seconds = min(retry_seconds * 2, 30)
 
@@ -123,3 +119,8 @@ class BinancePublicPriceFeed:
 
     async def close(self) -> None:
         await self.client.aclose()
+
+
+# Temporary import compatibility for callers that have not yet been migrated.
+# Both names now point to the USD-M futures-only implementation.
+BinancePublicPriceFeed = BinanceFuturesPriceFeed
