@@ -15,9 +15,8 @@ THREAD_FIELDS = 'id,username,text,timestamp,permalink,media_type,is_quote_post'
 class ThreadsOfficialProvider:
     """Poll public Threads profiles through Meta's official Threads API.
 
-    The provider is intentionally isolated from the trading pipeline so the
-    ingestion mechanism can be changed later without touching signal, risk, or
-    execution code.
+    Authentication is sent in the Authorization header so access tokens never
+    appear in request URLs or ordinary HTTP client logs.
     """
 
     def __init__(
@@ -30,7 +29,13 @@ class ThreadsOfficialProvider:
         self.access_token = access_token.strip()
         self.watchlist = watchlist
         self.poll_seconds = max(5, poll_seconds)
-        self.client = httpx.AsyncClient(base_url=api_base.rstrip('/'), timeout=15.0)
+        headers = {'Authorization': f'Bearer {self.access_token}'} if self.access_token else {}
+        self.client = httpx.AsyncClient(
+            base_url=api_base.rstrip('/'),
+            timeout=15.0,
+            headers=headers,
+        )
+        self.last_error: str | None = None
 
     @property
     def configured(self) -> bool:
@@ -49,10 +54,15 @@ class ThreadsOfficialProvider:
                 'username': username,
                 'fields': THREAD_FIELDS,
                 'limit': 10,
-                'access_token': self.access_token,
             },
         )
-        response.raise_for_status()
+        if response.is_error:
+            body = response.text[:800].replace('\n', ' ')
+            self.last_error = f'HTTP {response.status_code}: {body}'
+            log.error('Threads API error for @%s: %s', username, self.last_error)
+            response.raise_for_status()
+
+        self.last_error = None
         payload = response.json()
 
         result: list[SocialPost] = []
