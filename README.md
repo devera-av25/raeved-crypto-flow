@@ -13,7 +13,7 @@ This branch is deliberately **paper-only**. It consumes public market data and p
 3. Deduplicate posts in SQLite by Threads post ID.
 4. Apply a cheap deterministic crypto/trading relevance pre-filter.
 5. Send candidate posts to DeepSeek V4 Flash in non-thinking JSON mode.
-6. Validate the model response with Pydantic.
+6. Validate the model response with Pydantic and normalize asset labels such as `$BMT`, `BMT/USDT`, or `BMTUSDT` into one canonical symbol.
 7. Convert analysis into a deterministic signal score.
 8. Read always-on prices from Binance public WebSocket streams.
 9. For AI-detected assets outside the always-on list, verify the USDT pair with Binance's public REST ticker and start a WebSocket listener dynamically.
@@ -100,7 +100,7 @@ Expected health metadata when the CLI provider is available:
 pytest -q
 ```
 
-The test suite covers paper execution safeguards, official Threads payload normalization, anonymous CLI stale/pinned-post filtering, and dynamic Binance pair discovery.
+The test suite covers paper execution safeguards, AI asset-symbol normalization, official Threads payload normalization, anonymous CLI stale/pinned-post filtering, and dynamic Binance pair discovery.
 
 ## Current safeguards
 
@@ -114,6 +114,7 @@ The test suite covers paper execution safeguards, official Threads payload norma
 - Spot-only simulated sells; no leverage or synthetic shorts.
 - Threads post IDs are deduplicated before analysis/trading.
 - Stale/pinned Threads posts are filtered by age before entering the pipeline.
+- AI asset labels are normalized/deduplicated before market lookup.
 - Unknown Binance pairs are verified before a dynamic WebSocket listener is started.
 
 ## Known MVP limitations
