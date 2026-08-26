@@ -72,3 +72,5 @@ class RuntimeSettingsUpdate(BaseModel):
     threads_max_post_age_seconds: int | None = Field(default=None, ge=0, le=86400)
     threads_watchlist: list[str] | None = None
     analytics_snapshot_seconds: int | None = Field(default=None, ge=5, le=300)
+    entry_max_deviation_pct: float | None = Field(default=None, ge=0, le=0.25)
+    no_entry_max_age_seconds: int | None = Field(default=None, ge=0, le=86400)
