@@ -1,0 +1,109 @@
+import uuid
+from dataclasses import dataclass, field
+from .models import AIAnalysis, PaperTrade, Signal
+
+
+@dataclass
+class PaperPortfolio:
+    cash_usdt: float
+    positions: dict[str, float] = field(default_factory=dict)
+    realized_pnl_usdt: float = 0.0
+
+    def equity(self, prices: dict[str, float]) -> float:
+        value = self.cash_usdt
+        for symbol, qty in self.positions.items():
+            value += qty * prices.get(symbol, 0.0)
+        return value
+
+
+class SignalEngine:
+    """Deterministic research scoring. AI classifies; code decides whether to simulate."""
+
+    def __init__(self, min_score: float):
+        self.min_score = min_score
+
+    def build(self, post_id: str, username: str, analysis: AIAnalysis) -> list[Signal]:
+        if not analysis.relevant or not analysis.assets:
+            return []
+        # Penalize uncertainty/risk instead of letting model prose decide execution.
+        score = 100 * (
+            0.30 * analysis.confidence
+            + 0.25 * analysis.impact
+            + 0.20 * analysis.urgency
+            + 0.25 * (1 - analysis.risk)
+        )
+        if analysis.requires_verification:
+            score *= 0.75
+        side = 'NONE'
+        if score >= self.min_score:
+            if analysis.direction == 'bullish':
+                side = 'BUY'
+            elif analysis.direction == 'bearish':
+                side = 'SELL'
+        return [Signal(
+            post_id=post_id,
+            username=username,
+            symbol=f'{asset.upper()}USDT',
+            side=side,
+            score=round(score, 2),
+            reason=f'{analysis.event_type}: {analysis.direction}',
+            analysis=analysis,
+        ) for asset in analysis.assets]
+
+
+class PaperExecutor:
+    """Simulation only. This module has no exchange client and cannot place real orders."""
+
+    def __init__(self, starting_cash: float, max_position_pct: float, max_asset_exposure_pct: float):
+        self.portfolio = PaperPortfolio(cash_usdt=starting_cash)
+        self.max_position_pct = max_position_pct
+        self.max_asset_exposure_pct = max_asset_exposure_pct
+        self.fee_rate = 0.001
+        self.slippage_rate = 0.0005
+
+    def simulate(self, signal: Signal, market_price: float, all_prices: dict[str, float]) -> PaperTrade | None:
+        if signal.side == 'NONE' or market_price <= 0:
+            return None
+
+        equity = self.portfolio.equity(all_prices)
+        current_qty = self.portfolio.positions.get(signal.symbol, 0.0)
+        current_value = abs(current_qty * market_price)
+        max_asset_value = equity * self.max_asset_exposure_pct
+        order_budget = min(equity * self.max_position_pct, max(0.0, max_asset_value - current_value))
+        if order_budget <= 0:
+            return None
+
+        slip = self.slippage_rate if signal.side == 'BUY' else -self.slippage_rate
+        fill_price = market_price * (1 + slip)
+        quantity = order_budget / fill_price
+        fee = order_budget * self.fee_rate
+
+        if signal.side == 'BUY':
+            total_cost = order_budget + fee
+            if total_cost > self.portfolio.cash_usdt:
+                return None
+            self.portfolio.cash_usdt -= total_cost
+            self.portfolio.positions[signal.symbol] = current_qty + quantity
+        else:
+            # Paper SELL is spot-only in MVP: never creates a short position.
+            sell_qty = min(max(current_qty, 0.0), quantity)
+            if sell_qty <= 0:
+                return None
+            quantity = sell_qty
+            proceeds = quantity * fill_price
+            fee = proceeds * self.fee_rate
+            self.portfolio.cash_usdt += proceeds - fee
+            self.portfolio.positions[signal.symbol] = current_qty - quantity
+            order_budget = proceeds
+
+        return PaperTrade(
+            id=str(uuid.uuid4()),
+            signal_post_id=signal.post_id,
+            symbol=signal.symbol,
+            side=signal.side,
+            quantity=quantity,
+            signal_price=market_price,
+            fill_price=fill_price,
+            fee_usdt=fee,
+            notional_usdt=order_budget,
+        )
