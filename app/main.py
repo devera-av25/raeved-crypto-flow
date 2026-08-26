@@ -2,9 +2,10 @@ import asyncio
 import logging
 import re
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 import truststore
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Query
 
 # Python.org installs on macOS don't always use the same certificate store as
 # the operating system. Use the native trust store so HTTPS/WSS connections
@@ -12,10 +13,11 @@ from fastapi import FastAPI
 truststore.inject_into_ssl()
 
 from .ai import DeepSeekAnalyzer
+from .analytics import OutcomeTracker
 from .config import get_settings
 from .dashboard import dashboard_html
 from .market import BinancePublicPriceFeed
-from .models import SocialPost
+from .models import RuntimeSettingsUpdate, SocialPost
 from .paper import PaperExecutor, SignalEngine
 from .social import ThreadsCliProvider, ThreadsOfficialProvider
 from .store import Store
@@ -31,7 +33,13 @@ market = BinancePublicPriceFeed(
 )
 ai = DeepSeekAnalyzer(settings.deepseek_api_key, settings.deepseek_base_url, settings.deepseek_model)
 signals = SignalEngine(settings.min_signal_score)
-paper = PaperExecutor(settings.starting_cash_usdt, settings.max_position_pct, settings.max_asset_exposure_pct)
+paper = PaperExecutor(
+    settings.starting_cash_usdt,
+    settings.max_position_pct,
+    settings.max_asset_exposure_pct,
+    fee_rate=settings.paper_fee_rate,
+    slippage_rate=settings.paper_slippage_rate,
+)
 
 if settings.threads_provider.strip().lower() == 'official':
     social = ThreadsOfficialProvider(
@@ -49,6 +57,8 @@ else:
         max_post_age_seconds=settings.threads_max_post_age_seconds,
     )
 
+outcomes = OutcomeTracker(store, market)
+
 CRYPTO_TERMS = {
     'btc', 'bitcoin', 'eth', 'ethereum', 'sol', 'solana', 'bnb', 'xrp', 'doge', 'dogecoin', 'crypto',
     'token', 'blockchain', 'etf', 'stablecoin', 'binance', 'coinbase', 'exchange', 'wallet', 'airdrop',
@@ -57,6 +67,56 @@ CRYPTO_TERMS = {
 }
 TICKER_PATTERN = re.compile(r'(?<!\w)[$#]([A-Za-z][A-Za-z0-9]{1,9})(?=\b|/)', re.IGNORECASE)
 PAIR_PATTERN = re.compile(r'\b[A-Za-z][A-Za-z0-9]{1,9}\s*/\s*USDT\b', re.IGNORECASE)
+
+
+def _normalize_watchlist(values: list[str]) -> list[str]:
+    result = []
+    seen = set()
+    for value in values:
+        username = str(value).strip().lstrip('@')
+        if not username or username.lower() in seen:
+            continue
+        seen.add(username.lower())
+        result.append(username)
+    return result
+
+
+def _base_runtime_settings() -> dict:
+    return {
+        'min_signal_score': float(settings.min_signal_score),
+        'max_position_pct': float(settings.max_position_pct),
+        'max_asset_exposure_pct': float(settings.max_asset_exposure_pct),
+        'paper_fee_rate': float(settings.paper_fee_rate),
+        'paper_slippage_rate': float(settings.paper_slippage_rate),
+        'threads_poll_seconds': int(settings.threads_poll_seconds),
+        'threads_fetch_limit': int(settings.threads_fetch_limit),
+        'threads_max_post_age_seconds': int(settings.threads_max_post_age_seconds),
+        'threads_watchlist': list(settings.watchlist),
+        'analytics_snapshot_seconds': int(settings.analytics_snapshot_seconds),
+    }
+
+
+runtime_values = _base_runtime_settings()
+
+
+def _apply_runtime_settings(values: dict) -> None:
+    if 'threads_watchlist' in values:
+        values = dict(values)
+        values['threads_watchlist'] = _normalize_watchlist(values['threads_watchlist'])
+
+    runtime_values.update(values)
+    signals.min_score = float(runtime_values['min_signal_score'])
+    paper.max_position_pct = float(runtime_values['max_position_pct'])
+    paper.max_asset_exposure_pct = float(runtime_values['max_asset_exposure_pct'])
+    paper.fee_rate = float(runtime_values['paper_fee_rate'])
+    paper.slippage_rate = float(runtime_values['paper_slippage_rate'])
+
+    social.watchlist = list(runtime_values['threads_watchlist'])
+    social.poll_seconds = max(5, int(runtime_values['threads_poll_seconds']))
+    if hasattr(social, 'fetch_limit'):
+        social.fetch_limit = max(1, min(int(runtime_values['threads_fetch_limit']), 50))
+    if hasattr(social, 'max_post_age_seconds'):
+        social.max_post_age_seconds = max(0, int(runtime_values['threads_max_post_age_seconds']))
 
 
 def is_candidate(post: SocialPost) -> bool:
@@ -71,23 +131,36 @@ async def process_post(post: SocialPost) -> None:
         return
     if not is_candidate(post):
         return
+
+    ai_started_at = datetime.now(timezone.utc)
     try:
         analysis = await ai.analyze(post)
     except Exception:
         log.exception('AI analysis failed for post %s', post.id)
         return
+    ai_completed_at = datetime.now(timezone.utc)
 
     for signal in signals.build(post.id, post.username, analysis):
-        await store.save_signal(signal)
-        if signal.side == 'NONE':
-            continue
+        signal_id = await store.save_signal(signal)
 
-        # Social accounts frequently mention altcoins outside the always-on
-        # watchlist. Resolve those pairs against Binance public market data on
-        # demand, then keep valid pairs streaming over WebSocket.
+        # Research observation happens for every signal, even below the trade
+        # threshold. This is what lets us calibrate thresholds using outcomes.
         snap = await market.ensure_price(signal.symbol)
+        price_ready_at = datetime.now(timezone.utc) if snap else None
+        await outcomes.register(
+            signal_id=signal_id,
+            signal=signal,
+            post=post,
+            ai_started_at=ai_started_at,
+            ai_completed_at=ai_completed_at,
+            snapshot=snap,
+            price_ready_at=price_ready_at,
+        )
+
         if not snap:
-            log.info('No Binance USDT market for signal %s; signal stored only', signal.symbol)
+            log.info('No Binance USDT market for signal %s; signal stored for research only', signal.symbol)
+            continue
+        if signal.side == 'NONE':
             continue
 
         prices = {k.upper(): v.price for k, v in market.latest.items()}
@@ -97,22 +170,71 @@ async def process_post(post: SocialPost) -> None:
             log.info('PAPER %s %s score=%s fill=%s', signal.side, signal.symbol, signal.score, trade.fill_price)
 
 
+async def _record_equity_loop() -> None:
+    while True:
+        prices = {k.upper(): v.price for k, v in market.latest.items()}
+        equity = paper.portfolio.equity(prices)
+        await store.save_equity_snapshot(
+            cash_usdt=paper.portfolio.cash_usdt,
+            equity_usdt=equity,
+            positions=paper.portfolio.positions,
+        )
+        await asyncio.sleep(max(5, int(runtime_values['analytics_snapshot_seconds'])))
+
+
+def _portfolio_payload() -> dict:
+    prices = {k.upper(): v.price for k, v in market.latest.items()}
+    equity = paper.portfolio.equity(prices)
+    positions = []
+    for symbol, quantity in sorted(paper.portfolio.positions.items()):
+        current_price = prices.get(symbol, 0.0)
+        avg_cost = paper.portfolio.avg_costs.get(symbol, 0.0)
+        market_value = quantity * current_price
+        cost_basis = quantity * avg_cost
+        unrealized = market_value - cost_basis
+        positions.append({
+            'symbol': symbol,
+            'quantity': quantity,
+            'current_price': current_price,
+            'avg_cost': avg_cost,
+            'market_value_usdt': market_value,
+            'unrealized_pnl_usdt': unrealized,
+            'unrealized_pnl_pct': ((current_price / avg_cost) - 1) * 100 if avg_cost > 0 and current_price > 0 else None,
+            'weight_pct': (market_value / equity) * 100 if equity > 0 else 0,
+        })
+    return {
+        'starting_cash_usdt': settings.starting_cash_usdt,
+        'cash_usdt': paper.portfolio.cash_usdt,
+        'equity_usdt': equity,
+        'pnl_usdt': equity - settings.starting_cash_usdt,
+        'pnl_pct': ((equity / settings.starting_cash_usdt) - 1) * 100 if settings.starting_cash_usdt else 0,
+        'realized_pnl_usdt': paper.portfolio.realized_pnl_usdt,
+        'unrealized_pnl_usdt': paper.portfolio.unrealized_pnl(prices),
+        'positions': positions,
+    }
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await store.init()
+    persisted = await store.get_runtime_settings()
+    _apply_runtime_settings(persisted)
+
     market_task = asyncio.create_task(market.run(), name='market-feed')
     social_task = asyncio.create_task(social.run(process_post), name='threads-poller')
-    app.state.tasks = [market_task, social_task]
+    equity_task = asyncio.create_task(_record_equity_loop(), name='equity-recorder')
+    app.state.tasks = [market_task, social_task, equity_task]
     yield
     for task in app.state.tasks:
         task.cancel()
     await asyncio.gather(*app.state.tasks, return_exceptions=True)
+    await outcomes.close()
     await social.close()
     await market.close()
     await ai.close()
 
 
-app = FastAPI(title='Raeved Crypto Flow', version='0.1.0', lifespan=lifespan)
+app = FastAPI(title='Raeved Crypto Flow', version='0.2.0', lifespan=lifespan)
 
 
 @app.get('/health')
@@ -128,6 +250,7 @@ async def health() -> dict:
         'market_symbols_live': len(market.latest),
         'market_symbols_expected': len(settings.symbols),
         'market_symbols_discovered': max(0, len(market.symbols) - len(settings.symbols)),
+        'signal_threshold': signals.min_score,
     }
 
 
@@ -139,16 +262,82 @@ async def state() -> dict:
         'mode': 'paper-only',
         'social_source': 'threads',
         'social_provider': social.name,
-        'watchlist': settings.watchlist,
+        'watchlist': list(social.watchlist),
         'prices': prices,
-        'portfolio': {
-            'starting_cash_usdt': settings.starting_cash_usdt,
-            'cash_usdt': paper.portfolio.cash_usdt,
-            'equity_usdt': paper.portfolio.equity(prices),
-            'positions': paper.portfolio.positions,
-        },
+        'portfolio': _portfolio_payload(),
         'activity': activity,
     }
+
+
+@app.get('/api/analytics')
+async def analytics(
+    window_hours: int = Query(default=24, ge=1, le=24 * 90),
+    source: str | None = Query(default=None),
+    min_score: float = Query(default=0, ge=0, le=100),
+) -> dict:
+    data = await store.analytics(window_hours=window_hours, source=source, min_score=min_score)
+    portfolio = _portfolio_payload()
+    data['portfolio'] = portfolio
+    data['summary'].update({
+        'equity_usdt': portfolio['equity_usdt'],
+        'cash_usdt': portfolio['cash_usdt'],
+        'pnl_usdt': portfolio['pnl_usdt'],
+        'pnl_pct': portfolio['pnl_pct'],
+        'realized_pnl_usdt': portfolio['realized_pnl_usdt'],
+        'unrealized_pnl_usdt': portfolio['unrealized_pnl_usdt'],
+    })
+    data['runtime'] = dict(runtime_values)
+    return data
+
+
+@app.get('/api/settings')
+async def get_runtime_settings_endpoint() -> dict:
+    return {
+        'editable': dict(runtime_values),
+        'persisted_overrides': await store.get_runtime_settings(),
+        'restart_required': {
+            'threads_provider': settings.threads_provider,
+            'threads_cli_path': settings.threads_cli_path,
+            'deepseek_model': settings.deepseek_model,
+            'database_path': settings.database_path,
+            'starting_cash_usdt': settings.starting_cash_usdt,
+            'market_symbols': settings.symbols,
+            'binance_rest_base': settings.binance_rest_base,
+            'binance_ws_base': settings.binance_ws_base,
+        },
+        'not_yet_enforced': {
+            'max_daily_loss_pct': settings.max_daily_loss_pct,
+        },
+    }
+
+
+@app.patch('/api/settings')
+async def update_runtime_settings_endpoint(update: RuntimeSettingsUpdate) -> dict:
+    values = update.model_dump(exclude_none=True)
+    if 'threads_watchlist' in values:
+        values['threads_watchlist'] = _normalize_watchlist(values['threads_watchlist'])
+
+    candidate = dict(runtime_values)
+    candidate.update(values)
+    if float(candidate['max_position_pct']) > float(candidate['max_asset_exposure_pct']):
+        raise HTTPException(
+            status_code=422,
+            detail='Max position percentage cannot exceed max asset exposure percentage.',
+        )
+
+    await store.set_runtime_settings(values)
+    _apply_runtime_settings(values)
+    return {'status': 'ok', 'editable': dict(runtime_values)}
+
+
+@app.delete('/api/settings')
+async def reset_runtime_settings_endpoint() -> dict:
+    await store.clear_runtime_settings()
+    base = _base_runtime_settings()
+    runtime_values.clear()
+    runtime_values.update(base)
+    _apply_runtime_settings(base)
+    return {'status': 'ok', 'editable': dict(runtime_values)}
 
 
 @app.get('/')
