@@ -31,3 +31,20 @@ def test_sell_never_opens_short_position():
     paper = PaperExecutor(starting_cash=100000, max_position_pct=.03, max_asset_exposure_pct=.10)
     assert paper.simulate(signal, market_price=3000, all_prices={'ETHUSDT': 3000}) is None
     assert paper.portfolio.positions.get('ETHUSDT', 0) == 0
+
+
+def test_asset_labels_are_normalized_and_deduplicated():
+    engine = SignalEngine(min_score=70)
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['$BMT', 'BMT/USDT', 'BMTUSDT', '#KAITO'],
+        direction='bullish',
+        confidence=.95,
+        impact=.9,
+        urgency=.9,
+        risk=.1,
+    )
+
+    signals = engine.build('p4', 'source', analysis)
+
+    assert [signal.symbol for signal in signals] == ['BMTUSDT', 'KAITOUSDT']
