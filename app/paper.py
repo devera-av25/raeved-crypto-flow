@@ -1,5 +1,7 @@
+import re
 import uuid
 from dataclasses import dataclass, field
+
 from .models import AIAnalysis, PaperTrade, Signal
 
 
@@ -14,6 +16,26 @@ class PaperPortfolio:
         for symbol, qty in self.positions.items():
             value += qty * prices.get(symbol, 0.0)
         return value
+
+
+def _asset_to_symbol(asset: str) -> str | None:
+    """Normalize model asset labels such as `$BMT`, `BMT/USDT` or `BMTUSDT`."""
+
+    value = str(asset).strip().upper().lstrip('$#')
+    value = re.sub(r'\s+', '', value)
+    if value.endswith('/USDT'):
+        value = value[:-5]
+    elif value.endswith('-USDT'):
+        value = value[:-5]
+    elif value.endswith('_USDT'):
+        value = value[:-5]
+    elif value.endswith('USDT') and len(value) > 4:
+        value = value[:-4]
+
+    value = re.sub(r'[^A-Z0-9]', '', value)
+    if not value or value == 'USDT':
+        return None
+    return f'{value}USDT'
 
 
 class SignalEngine:
@@ -40,15 +62,26 @@ class SignalEngine:
                 side = 'BUY'
             elif analysis.direction == 'bearish':
                 side = 'SELL'
-        return [Signal(
-            post_id=post_id,
-            username=username,
-            symbol=f'{asset.upper()}USDT',
-            side=side,
-            score=round(score, 2),
-            reason=f'{analysis.event_type}: {analysis.direction}',
-            analysis=analysis,
-        ) for asset in analysis.assets]
+
+        result: list[Signal] = []
+        seen: set[str] = set()
+        for asset in analysis.assets:
+            symbol = _asset_to_symbol(asset)
+            if not symbol or symbol in seen:
+                continue
+            seen.add(symbol)
+            result.append(
+                Signal(
+                    post_id=post_id,
+                    username=username,
+                    symbol=symbol,
+                    side=side,
+                    score=round(score, 2),
+                    reason=f'{analysis.event_type}: {analysis.direction}',
+                    analysis=analysis,
+                )
+            )
+        return result
 
 
 class PaperExecutor:
