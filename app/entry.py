@@ -5,7 +5,25 @@ from datetime import datetime, timezone
 
 NUMBER_PATTERN = re.compile(r'(?<![A-Za-z0-9])\$?(\d+(?:\.\d+)?)(?![A-Za-z0-9])')
 ENTRY_PATTERN = re.compile(r'\bentry\b', re.IGNORECASE)
+ZONE_PATTERN = re.compile(r'\b(?:buy|sell|long|short)\s*zone\b', re.IGNORECASE)
 STOP_TOKENS = re.compile(r'\b(?:target|targets|tp\d*|take[-\s]?profit|stop|stoploss|stop[-\s]?loss|sl|leverage|funding)\b', re.IGNORECASE)
+SIDE_ASSET_PRICE_PATTERNS = (
+    # LONG BTC: 60400 / SHORT $ETH @ 2550 / BUY #AIO 0.0464
+    re.compile(
+        r'\b(?:long|short|buy|sell)\b\s*'
+        r'(?:[:\-]\s*)?'
+        r'(?:[$#]?[A-Za-z][A-Za-z0-9]{1,11}(?:\s*/\s*USDT)?\s*)?'
+        r'(?:@|:|=)?\s*\$?(\d+(?:\.\d+)?)(?!\s*[xX]\b)',
+        re.IGNORECASE,
+    ),
+    # BTC LONG: 60400 / $ETH SHORT @ 2550
+    re.compile(
+        r'(?:[$#]?[A-Za-z][A-Za-z0-9]{1,11}(?:\s*/\s*USDT)?)\s*'
+        r'\b(?:long|short|buy|sell)\b\s*(?:@|:|=)?\s*'
+        r'\$?(\d+(?:\.\d+)?)(?!\s*[xX]\b)',
+        re.IGNORECASE,
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -22,38 +40,67 @@ class EntryGateResult:
         return self.entry_low is not None and self.entry_high is not None
 
 
-def extract_explicit_entry_zone(text: str) -> tuple[float, float] | None:
-    """Extract explicitly labelled entry prices from common signal formats.
+def _positive_numbers(text: str) -> list[float]:
+    values: list[float] = []
+    for raw in NUMBER_PATTERN.findall(text):
+        try:
+            value = float(raw)
+        except ValueError:
+            continue
+        if value > 0:
+            values.append(value)
+    return values
 
-    Only numbers appearing after an ``entry`` label are considered. This avoids
-    treating leverage, targets, stop losses, percentages, or unrelated prices
-    elsewhere in a post as execution entries.
+
+def extract_explicit_entry_zone(text: str) -> tuple[float, float] | None:
+    """Extract high-confidence entry prices from common futures signal formats.
+
+    Deterministic parsing intentionally handles only formats whose semantics are
+    strong enough to trust without guessing: explicit ENTRY labels, BUY/SELL/
+    LONG/SHORT zones, and compact side+asset+price shorthand such as
+    ``LONG BTC: 60400``. TP/SL/leverage numbers are excluded.
     """
 
     values: list[float] = []
-    for line in str(text or '').splitlines():
+    lines = str(text or '').splitlines()
+
+    for line in lines:
         match = ENTRY_PATTERN.search(line)
-        if not match:
+        if match:
+            tail = line[match.end():]
+            stop = STOP_TOKENS.search(tail)
+            if stop:
+                tail = tail[:stop.start()]
+            if ':' in tail:
+                tail = tail.split(':', 1)[1]
+            values.extend(_positive_numbers(tail))
             continue
 
-        tail = line[match.end():]
-        stop = STOP_TOKENS.search(tail)
-        if stop:
-            tail = tail[:stop.start()]
+        zone_match = ZONE_PATTERN.search(line)
+        if zone_match:
+            tail = line[zone_match.end():]
+            stop = STOP_TOKENS.search(tail)
+            if stop:
+                tail = tail[:stop.start()]
+            if ':' in tail:
+                tail = tail.split(':', 1)[1]
+            values.extend(_positive_numbers(tail))
+            continue
 
-        # Labels such as "ENTRY PRICE:" and "ENTRY Zone:" are common. When a
-        # colon exists, only parse what follows it so words/ordinals in the
-        # label cannot become accidental prices.
-        if ':' in tail:
-            tail = tail.split(':', 1)[1]
-
-        for raw in NUMBER_PATTERN.findall(tail):
+        # Avoid interpreting lines explicitly describing targets/stops/leverage.
+        if STOP_TOKENS.search(line):
+            continue
+        for pattern in SIDE_ASSET_PRICE_PATTERNS:
+            match = pattern.search(line)
+            if not match:
+                continue
             try:
-                value = float(raw)
+                value = float(match.group(1))
             except ValueError:
                 continue
             if value > 0:
                 values.append(value)
+            break
 
     if not values:
         return None
@@ -78,17 +125,16 @@ def validate_entry_gate(
     *,
     max_entry_deviation_pct: float,
     no_entry_max_age_seconds: int,
+    semantic_entry_low: float | None = None,
+    semantic_entry_high: float | None = None,
     now: datetime | None = None,
 ) -> EntryGateResult:
     """Decide whether a paper execution is still close enough to the intended entry.
 
-    Posts may be ingested for a broad research window (for example one hour).
-    Execution remains conservative:
-    - explicit entry/entry-zone posts may execute only while current price is
-      within the configured distance of that zone;
-    - posts with no explicit entry are only executable while still very fresh.
-
-    Research observation is unaffected by this result.
+    Deterministic text extraction is preferred. A grounded LLM trade-plan entry
+    may be supplied as a fallback for formats that are semantically clear to the
+    model but not covered by the compact parser. The LLM value is only accepted
+    after the AI layer has verified that the number literally exists in the post.
     """
 
     now = now or datetime.now(timezone.utc)
@@ -98,6 +144,12 @@ def validate_entry_gate(
     age_seconds = max(0.0, (now - created.astimezone(timezone.utc)).total_seconds())
 
     zone = extract_explicit_entry_zone(text)
+    if zone is None and (semantic_entry_low is not None or semantic_entry_high is not None):
+        low = semantic_entry_low if semantic_entry_low is not None else semantic_entry_high
+        high = semantic_entry_high if semantic_entry_high is not None else semantic_entry_low
+        if low is not None and high is not None and low > 0 and high > 0:
+            zone = (min(float(low), float(high)), max(float(low), float(high)))
+
     if zone:
         low, high = zone
         distance = distance_to_entry_zone_pct(current_price, low, high)
