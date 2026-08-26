@@ -31,6 +31,7 @@ class BinanceFuturesPriceFeed:
         self.symbols = {symbol.lower() for symbol in symbols}
         self.latest: dict[str, MarketSnapshot] = {}
         self._tasks: dict[str, asyncio.Task] = {}
+        self.connected_streams: set[str] = set()
         self._running = False
         self.client = httpx.AsyncClient(base_url=self.rest_base, timeout=5.0)
 
@@ -44,6 +45,9 @@ class BinanceFuturesPriceFeed:
             event_time = event_time.replace(tzinfo=timezone.utc)
         age = (datetime.now(timezone.utc) - event_time.astimezone(timezone.utc)).total_seconds()
         return -2.0 <= age <= max_age_seconds
+
+    def fresh_snapshot_count(self, max_age_seconds: float = 5.0) -> int:
+        return sum(1 for snapshot in self.latest.values() if self._is_fresh(snapshot, max_age_seconds))
 
     def _start_listener(self, symbol: str) -> None:
         symbol = symbol.lower()
@@ -112,17 +116,23 @@ class BinanceFuturesPriceFeed:
         while True:
             try:
                 async with websockets.connect(url, ping_interval=20, ping_timeout=20) as ws:
+                    self.connected_streams.add(symbol)
                     retry_seconds = 1
-                    async for raw in ws:
-                        payload = json.loads(raw)
-                        self.latest[symbol] = MarketSnapshot(
-                            symbol=symbol.upper(),
-                            price=float(payload['p']),
-                            event_time=datetime.fromtimestamp(payload['E'] / 1000, tz=timezone.utc),
-                        )
+                    try:
+                        async for raw in ws:
+                            payload = json.loads(raw)
+                            self.latest[symbol] = MarketSnapshot(
+                                symbol=symbol.upper(),
+                                price=float(payload['p']),
+                                event_time=datetime.fromtimestamp(payload['E'] / 1000, tz=timezone.utc),
+                            )
+                    finally:
+                        self.connected_streams.discard(symbol)
             except asyncio.CancelledError:
+                self.connected_streams.discard(symbol)
                 raise
             except Exception:
+                self.connected_streams.discard(symbol)
                 log.exception('Public Binance USD-M mark-price feed failed for %s', symbol)
                 await asyncio.sleep(retry_seconds)
                 retry_seconds = min(retry_seconds * 2, 30)
@@ -139,6 +149,7 @@ class BinanceFuturesPriceFeed:
                 task.cancel()
             await asyncio.gather(*self._tasks.values(), return_exceptions=True)
             self._tasks.clear()
+            self.connected_streams.clear()
 
     async def close(self) -> None:
         await self.client.aclose()
