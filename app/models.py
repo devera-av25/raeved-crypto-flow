@@ -23,6 +23,31 @@ class MarketSnapshot(BaseModel):
     event_time: datetime = Field(default_factory=utc_now)
 
 
+class TradePlanExtraction(BaseModel):
+    """Structured source-authored futures setup extracted by the LLM.
+
+    These fields are semantic extraction only. Raeved still verifies extracted
+    values against the source text and applies deterministic market/risk gates
+    before anything can become a paper execution.
+    """
+
+    entry_low: float | None = Field(default=None, gt=0)
+    entry_high: float | None = Field(default=None, gt=0)
+    entry_kind: Literal[
+        'explicit_entry',
+        'entry_zone',
+        'buy_sell_zone',
+        'side_price_shorthand',
+        'trigger',
+        'none',
+    ] = 'none'
+    targets: list[float] = Field(default_factory=list)
+    stop_loss: float | None = Field(default=None, gt=0)
+    source_leverage_min: float | None = Field(default=None, gt=0)
+    source_leverage_max: float | None = Field(default=None, gt=0)
+    margin_mode: Literal['cross', 'isolated', 'unspecified'] = 'unspecified'
+
+
 class AIAnalysis(BaseModel):
     relevant: bool = False
     assets: list[str] = []
@@ -33,6 +58,7 @@ class AIAnalysis(BaseModel):
     urgency: float = Field(default=0, ge=0, le=1)
     risk: float = Field(default=1, ge=0, le=1)
     requires_verification: bool = False
+    trade_plan: TradePlanExtraction = Field(default_factory=TradePlanExtraction)
 
 
 class Signal(BaseModel):
