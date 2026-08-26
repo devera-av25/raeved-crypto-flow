@@ -5,12 +5,12 @@ import pytest
 
 import app.analytics as analytics_module
 from app.analytics import OutcomeTracker
-from app.models import AIAnalysis, MarketSnapshot, Signal, SocialPost
+from app.models import AIAnalysis, MarketSnapshot, Signal, SocialPost, TradePlanExtraction
 from app.store import Store
 
 
 @pytest.mark.asyncio
-async def test_signal_outcome_analytics_tracks_returns_and_latency(tmp_path):
+async def test_signal_outcome_analytics_tracks_returns_latency_and_trade_plan(tmp_path):
     store = Store(str(tmp_path / 'analytics.db'))
     await store.init()
 
@@ -18,7 +18,7 @@ async def test_signal_outcome_analytics_tracks_returns_and_latency(tmp_path):
     post = SocialPost(
         id='post-1',
         username='source_a',
-        text='$BTC looks bullish',
+        text='$BTC LONG\nEntry: 100\nTP1: 110\nTP2: 120\nSL: 95\nCross 10x-20x',
         created_at=now - timedelta(seconds=8),
         detected_at=now - timedelta(seconds=3),
         url='https://www.threads.com/@source_a/post/1',
@@ -34,6 +34,16 @@ async def test_signal_outcome_analytics_tracks_returns_and_latency(tmp_path):
         confidence=.9,
         urgency=.7,
         risk=.2,
+        trade_plan=TradePlanExtraction(
+            entry_low=100,
+            entry_high=100,
+            entry_kind='explicit_entry',
+            targets=[110, 120],
+            stop_loss=95,
+            source_leverage_min=10,
+            source_leverage_max=20,
+            margin_mode='cross',
+        ),
     )
     signal = Signal(
         post_id=post.id,
@@ -79,6 +89,76 @@ async def test_signal_outcome_analytics_tracks_returns_and_latency(tmp_path):
     assert data['latency']['detection_avg_s'] == 5.0
     assert data['latency']['ai_avg_s'] == 1.0
     assert data['equity_curve'][-1]['equity_usdt'] == 100500.0
+
+    recent = data['recent_outcomes'][0]
+    assert recent['call_side'] == 'LONG'
+    assert recent['entry_low'] == 100
+    assert recent['entry_high'] == 100
+    assert recent['targets'] == [110, 120]
+    assert recent['stop_loss'] == 95
+    assert recent['source_leverage_min'] == 10
+    assert recent['source_leverage_max'] == 20
+    assert recent['margin_mode'] == 'cross'
+    assert recent['execution_status'] == 'eligible'
+
+
+@pytest.mark.asyncio
+async def test_low_score_signal_still_exposes_source_call_before_execution(tmp_path):
+    store = Store(str(tmp_path / 'research-plan.db'))
+    await store.init()
+    now = datetime.now(timezone.utc)
+    post = SocialPost(
+        id='post-research',
+        username='source_b',
+        text='SHORT ETH: 2500\nTP: 2400\nSL: 2600',
+        created_at=now,
+        detected_at=now,
+    )
+    await store.save_post_if_new(post)
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['ETH'],
+        direction='bearish',
+        trade_plan=TradePlanExtraction(
+            entry_low=2500,
+            entry_high=2500,
+            entry_kind='side_price_shorthand',
+            targets=[2400],
+            stop_loss=2600,
+        ),
+    )
+    signal = Signal(
+        post_id=post.id,
+        username=post.username,
+        symbol='ETHUSDT',
+        side='NONE',
+        score=60,
+        reason='trade_signal: bearish',
+        analysis=analysis,
+        created_at=now,
+    )
+    signal_id = await store.save_signal(signal)
+    await store.create_signal_outcome(
+        signal_id=signal_id,
+        signal=signal,
+        post=post,
+        ai_started_at=now,
+        ai_completed_at=now,
+        baseline_price=2500,
+        baseline_at=now,
+        price_ready_at=now,
+        market_supported=True,
+    )
+
+    data = await store.analytics(window_hours=24)
+    recent = data['recent_outcomes'][0]
+
+    assert recent['side'] == 'NONE'
+    assert recent['call_side'] == 'SHORT'
+    assert recent['execution_status'] == 'research'
+    assert recent['entry_low'] == 2500
+    assert recent['targets'] == [2400]
+    assert recent['stop_loss'] == 2600
 
 
 @pytest.mark.asyncio
