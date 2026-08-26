@@ -7,9 +7,6 @@ from datetime import datetime, timezone
 import truststore
 from fastapi import FastAPI, HTTPException, Query
 
-# Python.org installs on macOS don't always use the same certificate store as
-# the operating system. Use the native trust store so HTTPS/WSS connections
-# honor certificates trusted by macOS (including managed-network CAs).
 truststore.inject_into_ssl()
 
 from .ai import DeepSeekAnalyzer
@@ -17,9 +14,9 @@ from .analytics import OutcomeTracker
 from .config import get_settings
 from .dashboard import dashboard_html
 from .entry import validate_entry_gate
-from .market import BinancePublicPriceFeed
+from .market import BinanceFuturesPriceFeed
 from .models import RuntimeSettingsUpdate, SocialPost
-from .paper import PaperExecutor, SignalEngine
+from .paper import FuturesPaperExecutor, SignalEngine
 from .social import ThreadsCliProvider, ThreadsOfficialProvider
 from .store import Store
 
@@ -27,19 +24,20 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 settings = get_settings()
 store = Store(settings.database_path)
-market = BinancePublicPriceFeed(
+market = BinanceFuturesPriceFeed(
     settings.binance_ws_base,
     settings.symbols,
     rest_base=settings.binance_rest_base,
 )
 ai = DeepSeekAnalyzer(settings.deepseek_api_key, settings.deepseek_base_url, settings.deepseek_model)
 signals = SignalEngine(settings.min_signal_score)
-paper = PaperExecutor(
+paper = FuturesPaperExecutor(
     settings.starting_cash_usdt,
     settings.max_position_pct,
     settings.max_asset_exposure_pct,
     fee_rate=settings.paper_fee_rate,
     slippage_rate=settings.paper_slippage_rate,
+    leverage=settings.paper_leverage,
 )
 
 if settings.threads_provider.strip().lower() == 'official':
@@ -62,9 +60,9 @@ outcomes = OutcomeTracker(store, market)
 
 CRYPTO_TERMS = {
     'btc', 'bitcoin', 'eth', 'ethereum', 'sol', 'solana', 'bnb', 'xrp', 'doge', 'dogecoin', 'crypto',
-    'token', 'blockchain', 'etf', 'stablecoin', 'binance', 'coinbase', 'exchange', 'wallet', 'airdrop',
-    'listing', 'delisting', 'hack', 'exploit', 'usdt', 'spot', 'futures', 'long', 'short', 'buy', 'sell',
-    'entry', 'target', 'targets', 'take-profit', 'profit', 'stop', 'loss', 'bullish', 'bearish', 'dca',
+    'token', 'blockchain', 'etf', 'stablecoin', 'binance', 'exchange', 'wallet', 'airdrop', 'listing',
+    'delisting', 'hack', 'exploit', 'usdt', 'futures', 'perp', 'perpetual', 'long', 'short', 'buy', 'sell',
+    'entry', 'target', 'targets', 'take-profit', 'profit', 'stop', 'loss', 'bullish', 'bearish', 'leverage',
 }
 TICKER_PATTERN = re.compile(r'(?<!\w)[$#]([A-Za-z][A-Za-z0-9]{1,9})(?=\b|/)', re.IGNORECASE)
 PAIR_PATTERN = re.compile(r'\b[A-Za-z][A-Za-z0-9]{1,9}\s*/\s*USDT\b', re.IGNORECASE)
@@ -89,6 +87,7 @@ def _base_runtime_settings() -> dict:
         'max_asset_exposure_pct': float(settings.max_asset_exposure_pct),
         'paper_fee_rate': float(settings.paper_fee_rate),
         'paper_slippage_rate': float(settings.paper_slippage_rate),
+        'paper_leverage': float(settings.paper_leverage),
         'threads_poll_seconds': int(settings.threads_poll_seconds),
         'threads_fetch_limit': int(settings.threads_fetch_limit),
         'threads_max_post_age_seconds': int(settings.threads_max_post_age_seconds),
@@ -113,6 +112,7 @@ def _apply_runtime_settings(values: dict) -> None:
     paper.max_asset_exposure_pct = float(runtime_values['max_asset_exposure_pct'])
     paper.fee_rate = float(runtime_values['paper_fee_rate'])
     paper.slippage_rate = float(runtime_values['paper_slippage_rate'])
+    paper.leverage = float(runtime_values['paper_leverage'])
 
     social.watchlist = list(runtime_values['threads_watchlist'])
     social.poll_seconds = max(5, int(runtime_values['threads_poll_seconds']))
@@ -146,8 +146,8 @@ async def process_post(post: SocialPost) -> None:
     for signal in signals.build(post.id, post.username, analysis):
         signal_id = await store.save_signal(signal)
 
-        # Research observation happens for every signal, even below the trade
-        # threshold. This is what lets us calibrate thresholds using outcomes.
+        # Every signal is researched against Binance USD-M Futures mark price,
+        # even when it is below the paper-execution threshold.
         snap = await market.ensure_price(signal.symbol)
         price_ready_at = datetime.now(timezone.utc) if snap else None
         await outcomes.register(
@@ -161,15 +161,11 @@ async def process_post(post: SocialPost) -> None:
         )
 
         if not snap:
-            log.info('No Binance USDT market for signal %s; signal stored for research only', signal.symbol)
+            log.info('No Binance USD-M futures contract for %s; research signal stored only', signal.symbol)
             continue
         if signal.side == 'NONE':
             continue
 
-        # A broad ingestion window should not turn into stale-entry chasing.
-        # Explicit entry zones may remain executable for up to the research
-        # window only while market price stays near that zone. Signals without
-        # an explicit entry get a much shorter execution freshness limit.
         entry_gate = validate_entry_gate(
             post.text,
             post.created_at,
@@ -189,7 +185,7 @@ async def process_post(post: SocialPost) -> None:
                 else 'n/a'
             )
             log.info(
-                'PAPER SKIP %s %s score=%s entry_gate=%s age=%.1fs entry=%s distance=%s market=%s',
+                'FUTURES PAPER SKIP %s %s score=%s entry_gate=%s age=%.1fs entry=%s distance=%s mark=%s',
                 signal.side,
                 signal.symbol,
                 signal.score,
@@ -205,7 +201,14 @@ async def process_post(post: SocialPost) -> None:
         trade = paper.simulate(signal, snap.price, prices)
         if trade:
             await store.save_trade(trade)
-            log.info('PAPER %s %s score=%s fill=%s', signal.side, signal.symbol, signal.score, trade.fill_price)
+            log.info(
+                'FUTURES PAPER %s %s score=%s leverage=%sx fill=%s',
+                signal.side,
+                signal.symbol,
+                signal.score,
+                paper.leverage,
+                trade.fill_price,
+            )
 
 
 async def _record_equity_loop() -> None:
@@ -223,31 +226,51 @@ async def _record_equity_loop() -> None:
 def _portfolio_payload() -> dict:
     prices = {k.upper(): v.price for k, v in market.latest.items()}
     equity = paper.portfolio.equity(prices)
+    leverage = max(paper.leverage, 1.0)
     positions = []
     for symbol, quantity in sorted(paper.portfolio.positions.items()):
         current_price = prices.get(symbol, 0.0)
-        avg_cost = paper.portfolio.avg_costs.get(symbol, 0.0)
-        market_value = quantity * current_price
-        cost_basis = quantity * avg_cost
-        unrealized = market_value - cost_basis
+        avg_entry = paper.portfolio.avg_costs.get(symbol, 0.0)
+        notional = abs(quantity * current_price)
+        margin = notional / leverage
+        unrealized = quantity * (current_price - avg_entry)
         positions.append({
             'symbol': symbol,
-            'quantity': quantity,
+            'side': 'LONG' if quantity > 0 else 'SHORT',
+            'quantity': abs(quantity),
+            'signed_quantity': quantity,
             'current_price': current_price,
-            'avg_cost': avg_cost,
-            'market_value_usdt': market_value,
+            # Compatibility keys retained for the current dashboard while its
+            # labels are migrated from spot terminology.
+            'avg_cost': avg_entry,
+            'avg_entry': avg_entry,
+            'market_value_usdt': notional,
+            'notional_usdt': notional,
+            'margin_usdt': margin,
+            'leverage': leverage,
             'unrealized_pnl_usdt': unrealized,
-            'unrealized_pnl_pct': ((current_price / avg_cost) - 1) * 100 if avg_cost > 0 and current_price > 0 else None,
-            'weight_pct': (market_value / equity) * 100 if equity > 0 else 0,
+            'unrealized_pnl_pct': (unrealized / margin) * 100 if margin > 0 else None,
+            'roe_pct': (unrealized / margin) * 100 if margin > 0 else None,
+            'weight_pct': (margin / equity) * 100 if equity > 0 else 0,
         })
+
+    unrealized = paper.portfolio.unrealized_pnl(prices)
+    used_margin = paper.portfolio.used_margin(prices)
     return {
+        'market_type': 'binance-usdm-futures',
         'starting_cash_usdt': settings.starting_cash_usdt,
         'cash_usdt': paper.portfolio.cash_usdt,
+        'wallet_balance_usdt': paper.portfolio.cash_usdt,
         'equity_usdt': equity,
+        'available_margin_usdt': paper.portfolio.available_margin(prices),
+        'used_margin_usdt': used_margin,
+        'gross_exposure_usdt': paper.portfolio.gross_notional(prices),
+        'net_exposure_usdt': paper.portfolio.net_notional(prices),
+        'leverage': leverage,
         'pnl_usdt': equity - settings.starting_cash_usdt,
         'pnl_pct': ((equity / settings.starting_cash_usdt) - 1) * 100 if settings.starting_cash_usdt else 0,
         'realized_pnl_usdt': paper.portfolio.realized_pnl_usdt,
-        'unrealized_pnl_usdt': paper.portfolio.unrealized_pnl(prices),
+        'unrealized_pnl_usdt': unrealized,
         'positions': positions,
     }
 
@@ -258,7 +281,7 @@ async def lifespan(app: FastAPI):
     persisted = await store.get_runtime_settings()
     _apply_runtime_settings(persisted)
 
-    market_task = asyncio.create_task(market.run(), name='market-feed')
+    market_task = asyncio.create_task(market.run(), name='futures-market-feed')
     social_task = asyncio.create_task(social.run(process_post), name='threads-poller')
     equity_task = asyncio.create_task(_record_equity_loop(), name='equity-recorder')
     app.state.tasks = [market_task, social_task, equity_task]
@@ -272,23 +295,24 @@ async def lifespan(app: FastAPI):
     await ai.close()
 
 
-app = FastAPI(title='Raeved Crypto Flow', version='0.2.0', lifespan=lifespan)
+app = FastAPI(title='Raeved Crypto Futures Flow', version='0.3.0', lifespan=lifespan)
 
 
 @app.get('/health')
 async def health() -> dict:
     return {
         'status': 'ok',
-        'mode': 'paper-only',
+        'mode': 'futures-paper-only',
         'deepseek_configured': bool(settings.deepseek_api_key),
         'threads_provider': social.name,
         'threads_configured': social.configured,
         'threads_last_error': social.last_error,
-        'market_provider': 'binance-public-websocket+rest-discovery',
+        'market_provider': 'binance-usdm-futures-mark-price',
         'market_symbols_live': len(market.latest),
         'market_symbols_expected': len(settings.symbols),
         'market_symbols_discovered': max(0, len(market.symbols) - len(settings.symbols)),
         'signal_threshold': signals.min_score,
+        'paper_leverage': paper.leverage,
         'research_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
         'entry_max_deviation_pct': float(runtime_values['entry_max_deviation_pct']),
         'no_entry_max_age_seconds': int(runtime_values['no_entry_max_age_seconds']),
@@ -300,7 +324,8 @@ async def state() -> dict:
     activity = await store.recent_activity()
     prices = {k.upper(): v.price for k, v in market.latest.items()}
     return {
-        'mode': 'paper-only',
+        'mode': 'futures-paper-only',
+        'market_type': 'binance-usdm-futures',
         'social_source': 'threads',
         'social_provider': social.name,
         'watchlist': list(social.watchlist),
@@ -326,6 +351,10 @@ async def analytics(
         'pnl_pct': portfolio['pnl_pct'],
         'realized_pnl_usdt': portfolio['realized_pnl_usdt'],
         'unrealized_pnl_usdt': portfolio['unrealized_pnl_usdt'],
+        'used_margin_usdt': portfolio['used_margin_usdt'],
+        'available_margin_usdt': portfolio['available_margin_usdt'],
+        'gross_exposure_usdt': portfolio['gross_exposure_usdt'],
+        'net_exposure_usdt': portfolio['net_exposure_usdt'],
     })
     data['runtime'] = dict(runtime_values)
     return data
@@ -342,12 +371,15 @@ async def get_runtime_settings_endpoint() -> dict:
             'deepseek_model': settings.deepseek_model,
             'database_path': settings.database_path,
             'starting_cash_usdt': settings.starting_cash_usdt,
+            'market_type': 'binance-usdm-futures-only',
             'market_symbols': settings.symbols,
             'binance_rest_base': settings.binance_rest_base,
             'binance_ws_base': settings.binance_ws_base,
         },
         'not_yet_enforced': {
             'max_daily_loss_pct': settings.max_daily_loss_pct,
+            'liquidation_model': 'not implemented',
+            'funding_payments': 'not implemented',
         },
     }
 
@@ -363,7 +395,7 @@ async def update_runtime_settings_endpoint(update: RuntimeSettingsUpdate) -> dic
     if float(candidate['max_position_pct']) > float(candidate['max_asset_exposure_pct']):
         raise HTTPException(
             status_code=422,
-            detail='Max position percentage cannot exceed max asset exposure percentage.',
+            detail='Max position margin percentage cannot exceed max asset margin exposure percentage.',
         )
 
     await store.set_runtime_settings(values)
