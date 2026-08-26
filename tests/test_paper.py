@@ -1,0 +1,33 @@
+from app.models import AIAnalysis
+from app.paper import PaperExecutor, SignalEngine
+
+
+def test_low_score_does_not_trade():
+    engine = SignalEngine(min_score=75)
+    analysis = AIAnalysis(relevant=True, assets=['BTC'], direction='bullish', confidence=.2, impact=.2, urgency=.2, risk=.8)
+    signals = engine.build('p1', 'source', analysis)
+    assert len(signals) == 1
+    assert signals[0].side == 'NONE'
+
+
+def test_high_quality_signal_creates_paper_buy():
+    engine = SignalEngine(min_score=70)
+    analysis = AIAnalysis(relevant=True, assets=['BTC'], direction='bullish', confidence=.95, impact=.9, urgency=.9, risk=.1)
+    signal = engine.build('p2', 'source', analysis)[0]
+    assert signal.side == 'BUY'
+
+    paper = PaperExecutor(starting_cash=100000, max_position_pct=.03, max_asset_exposure_pct=.10)
+    trade = paper.simulate(signal, market_price=100000, all_prices={'BTCUSDT': 100000})
+    assert trade is not None
+    assert trade.notional_usdt <= 3000.01
+    assert paper.portfolio.cash_usdt < 100000
+    assert paper.portfolio.positions['BTCUSDT'] > 0
+
+
+def test_sell_never_opens_short_position():
+    engine = SignalEngine(min_score=70)
+    analysis = AIAnalysis(relevant=True, assets=['ETH'], direction='bearish', confidence=.95, impact=.9, urgency=.9, risk=.1)
+    signal = engine.build('p3', 'source', analysis)[0]
+    paper = PaperExecutor(starting_cash=100000, max_position_pct=.03, max_asset_exposure_pct=.10)
+    assert paper.simulate(signal, market_price=3000, all_prices={'ETHUSDT': 3000}) is None
+    assert paper.portfolio.positions.get('ETHUSDT', 0) == 0
