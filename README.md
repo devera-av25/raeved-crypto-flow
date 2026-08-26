@@ -15,10 +15,11 @@ This branch is deliberately **paper-only**. It consumes public market data and p
 5. Send candidate posts to DeepSeek V4 Flash in non-thinking JSON mode.
 6. Validate the model response with Pydantic.
 7. Convert analysis into a deterministic signal score.
-8. Read the latest price from Binance public WebSocket streams.
-9. Simulate a paper trade with position limits, fees and slippage.
-10. Persist posts, signals and trades in SQLite.
-11. Show current paper portfolio and activity at `/`.
+8. Read always-on prices from Binance public WebSocket streams.
+9. For AI-detected assets outside the always-on list, verify the USDT pair with Binance's public REST ticker and start a WebSocket listener dynamically.
+10. Simulate a paper trade with position limits, fees and slippage.
+11. Persist posts, signals and trades in SQLite.
+12. Show current paper portfolio and activity at `/`.
 
 ## Threads ingestion
 
@@ -42,6 +43,14 @@ Pinned posts can appear ahead of newer posts on Threads' crawler surface, so Rae
 
 The official Meta Threads API provider is still available as an optional fallback. Set `THREADS_PROVIDER=official` and provide `THREADS_ACCESS_TOKEN` with the required Meta permissions if you want to use it.
 
+## Dynamic Binance market data
+
+`MARKET_SYMBOLS` defines the always-on public Binance WebSocket streams (BTC, ETH, SOL, BNB, XRP and DOGE by default). Social accounts often mention smaller assets such as BMT, BTR, KAITO, MOVE, LTC or ZEC, so Raeved is not restricted to that static list.
+
+When DeepSeek produces a signal for a new asset, Raeved checks `<ASSET>USDT` against Binance's public `/api/v3/ticker/price` endpoint. If the pair exists, that response provides the immediate paper-trading price and Raeved starts a WebSocket listener for the newly discovered pair. Unsupported/non-Binance assets are kept as signals but are not paper-traded.
+
+This remains completely public/read-only market access; no Binance account or API key is used.
+
 ## Local setup
 
 ```bash
@@ -61,6 +70,7 @@ THREADS_WATCHLIST=incomes_sharks,gorillacryptox,alexandrosnguyen.real
 THREADS_POLL_SECONDS=15
 THREADS_FETCH_LIMIT=10
 THREADS_MAX_POST_AGE_SECONDS=300
+BINANCE_REST_BASE=https://api.binance.com
 ```
 
 Do **not** commit `.env`.
@@ -79,7 +89,8 @@ Expected health metadata when the CLI provider is available:
 {
   "threads_provider": "threads-cli-anonymous",
   "threads_configured": true,
-  "threads_last_error": null
+  "threads_last_error": null,
+  "market_provider": "binance-public-websocket+rest-discovery"
 }
 ```
 
@@ -89,10 +100,12 @@ Expected health metadata when the CLI provider is available:
 pytest -q
 ```
 
+The test suite covers paper execution safeguards, official Threads payload normalization, anonymous CLI stale/pinned-post filtering, and dynamic Binance pair discovery.
+
 ## Current safeguards
 
 - Paper mode only; no live execution adapter exists.
-- Binance integration is public/read-only WebSocket market data.
+- Binance integration is public/read-only market data.
 - Model output is schema validated before use.
 - AI never determines position size directly.
 - Deterministic minimum signal threshold.
@@ -101,13 +114,14 @@ pytest -q
 - Spot-only simulated sells; no leverage or synthetic shorts.
 - Threads post IDs are deduplicated before analysis/trading.
 - Stale/pinned Threads posts are filtered by age before entering the pipeline.
+- Unknown Binance pairs are verified before a dynamic WebSocket listener is started.
 
 ## Known MVP limitations
 
 - Public-profile monitoring is polling based; it is not a guaranteed push/streaming feed.
 - The anonymous crawler surface can change if Threads changes its public/server-rendered pages.
 - `threads-cli` only sees content exposed publicly; private/login-walled content is unavailable.
-- The current Binance feed subscribes only to `MARKET_SYMBOLS`. Signals for other assets are stored but cannot paper-trade until their market symbol is available in the feed.
+- Assets without a Binance USDT spot pair can be analyzed/stored but cannot be paper-traded by the current executor.
 - The portfolio is kept in memory while trades/posts are persisted; restart-safe portfolio reconstruction is a planned next step.
 - The first signal formula is an experiment baseline, not a validated profitable strategy.
 - Historical replay, source reputation scoring, market-reaction windows, drawdown gates and richer analytics remain to be added.
