@@ -1,65 +1,106 @@
 import asyncio
 import logging
-from datetime import datetime, timezone
 from collections.abc import Awaitable, Callable
-from twikit.guest import GuestClient
+from datetime import datetime, timezone
+
+import httpx
+
 from .models import SocialPost
 
 log = logging.getLogger(__name__)
 
+THREAD_FIELDS = 'id,username,text,timestamp,permalink,media_type,is_quote_post'
 
-class TwikitGuestProvider:
-    """Best-effort, $0 X reader using Twikit guest access.
 
-    This is intentionally isolated behind a provider so it can later be replaced
-    by the official X API without changing the trading pipeline.
+class ThreadsOfficialProvider:
+    """Poll public Threads profiles through Meta's official Threads API.
+
+    The provider is intentionally isolated from the trading pipeline so the
+    ingestion mechanism can be changed later without touching signal, risk, or
+    execution code.
     """
 
-    def __init__(self, watchlist: list[str], poll_seconds: int = 15):
+    def __init__(
+        self,
+        access_token: str,
+        watchlist: list[str],
+        api_base: str = 'https://graph.threads.net',
+        poll_seconds: int = 15,
+    ):
+        self.access_token = access_token.strip()
         self.watchlist = watchlist
         self.poll_seconds = max(5, poll_seconds)
-        self.client = GuestClient()
-        self._activated = False
+        self.client = httpx.AsyncClient(base_url=api_base.rstrip('/'), timeout=15.0)
 
-    async def activate(self) -> None:
-        if not self._activated:
-            await self.client.activate()
-            self._activated = True
+    @property
+    def configured(self) -> bool:
+        return bool(self.access_token and self.watchlist)
+
+    async def close(self) -> None:
+        await self.client.aclose()
 
     async def fetch_recent(self, username: str) -> list[SocialPost]:
-        await self.activate()
-        user = await self.client.get_user_by_screen_name(username)
-        tweets = await self.client.get_user_tweets(str(user.id))
+        if not self.access_token:
+            return []
+
+        response = await self.client.get(
+            '/profile_posts',
+            params={
+                'username': username,
+                'fields': THREAD_FIELDS,
+                'limit': 10,
+                'access_token': self.access_token,
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+
         result: list[SocialPost] = []
-        for tweet in list(tweets)[:10]:
-            created = getattr(tweet, 'created_at_datetime', None)
-            if created is None:
-                raw = getattr(tweet, 'created_at', None)
-                if raw:
-                    try:
-                        created = datetime.strptime(raw, '%a %b %d %H:%M:%S %z %Y')
-                    except ValueError:
-                        created = None
-            created = created or datetime.now(timezone.utc)
-            text = getattr(tweet, 'text', None) or getattr(tweet, 'full_text', '') or ''
-            tweet_id = str(tweet.id)
-            result.append(SocialPost(
-                id=tweet_id,
-                username=username,
-                text=text,
-                created_at=created,
-                url=f'https://x.com/{username}/status/{tweet_id}',
-            ))
+        for item in payload.get('data', []):
+            post_id = str(item.get('id', '')).strip()
+            if not post_id:
+                continue
+
+            created = _parse_timestamp(item.get('timestamp'))
+            result.append(
+                SocialPost(
+                    id=post_id,
+                    username=item.get('username') or username,
+                    text=item.get('text') or '',
+                    created_at=created,
+                    url=item.get('permalink') or f'https://www.threads.net/@{username}',
+                )
+            )
         return result
 
     async def run(self, on_post: Callable[[SocialPost], Awaitable[None]]) -> None:
+        if not self.access_token:
+            log.warning('THREADS_ACCESS_TOKEN is not configured; Threads ingestion is disabled')
+            return
+        if not self.watchlist:
+            log.warning('THREADS_WATCHLIST is empty; Threads ingestion is disabled')
+            return
+
         while True:
             for username in self.watchlist:
                 try:
                     for post in reversed(await self.fetch_recent(username)):
                         await on_post(post)
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
-                    log.exception('X polling failed for @%s', username)
-                    # Guest tokens/endpoints can change; retry activation on next poll.
-                    self._activated = False
+                    log.exception('Threads polling failed for @%s', username)
             await asyncio.sleep(self.poll_seconds)
+
+
+def _parse_timestamp(value: str | None) -> datetime:
+    if not value:
+        return datetime.now(timezone.utc)
+    normalized = value.replace('Z', '+00:00')
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return datetime.now(timezone.utc)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
