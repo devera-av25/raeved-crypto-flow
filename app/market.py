@@ -15,9 +15,9 @@ class BinanceFuturesPriceFeed:
     """Read-only Binance USD-M Futures mark prices with dynamic discovery.
 
     Configured symbols stream continuously over the public mark-price WebSocket.
-    When an AI signal references another asset, the public USD-M premium-index
-    endpoint verifies that the futures contract exists and supplies an immediate
-    mark price. No Binance account, API key, or order endpoint is used.
+    Dynamic contracts are verified through the public premium-index endpoint.
+    Outcome sampling can explicitly refresh a mark price through REST so a
+    stalled WebSocket cannot silently turn every reaction into 0.00%.
     """
 
     def __init__(
@@ -47,14 +47,10 @@ class BinanceFuturesPriceFeed:
             name=f'binance-futures-{symbol}',
         )
 
-    async def ensure_price(self, symbol: str) -> MarketSnapshot | None:
-        """Return a USD-M futures mark price and start streaming new contracts."""
+    async def refresh_price(self, symbol: str) -> MarketSnapshot | None:
+        """Fetch and cache a fresh USD-M futures mark price from public REST."""
 
         key = symbol.lower()
-        current = self.get(key)
-        if current and key in self.symbols:
-            return current
-
         try:
             response = await self.client.get(
                 '/fapi/v1/premiumIndex',
@@ -66,6 +62,12 @@ class BinanceFuturesPriceFeed:
             response.raise_for_status()
             payload = response.json()
             price = float(payload['markPrice'])
+            event_ms = payload.get('time')
+            event_time = (
+                datetime.fromtimestamp(float(event_ms) / 1000, tz=timezone.utc)
+                if event_ms is not None
+                else datetime.now(timezone.utc)
+            )
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
             log.exception('Public Binance USD-M mark-price lookup failed for %s', symbol.upper())
             return None
@@ -73,9 +75,23 @@ class BinanceFuturesPriceFeed:
         snap = MarketSnapshot(
             symbol=symbol.upper(),
             price=price,
-            event_time=datetime.now(timezone.utc),
+            event_time=event_time,
         )
         self.latest[key] = snap
+        return snap
+
+    async def ensure_price(self, symbol: str) -> MarketSnapshot | None:
+        """Resolve a USD-M contract and start streaming it when necessary."""
+
+        key = symbol.lower()
+        current = self.get(key)
+        if current and key in self.symbols:
+            return current
+
+        snap = await self.refresh_price(symbol)
+        if snap is None:
+            return None
+
         self.symbols.add(key)
         if self._running:
             self._start_listener(key)
