@@ -29,22 +29,29 @@ class Settings(BaseSettings):
     threads_poll_seconds: int = 15
 
     starting_cash_usdt: float = 100000.0
+    # In futures mode these percentages represent margin allocation, not spot
+    # asset purchase value. Notional exposure scales with PAPER_LEVERAGE.
     max_position_pct: float = 0.03
     max_asset_exposure_pct: float = 0.10
     min_signal_score: float = 75.0
     max_daily_loss_pct: float = 0.02
     paper_fee_rate: float = 0.001
     paper_slippage_rate: float = 0.0005
+    # Conservative by default. Source-post leverage is research metadata only;
+    # Raeved does not blindly mirror 25x/50x calls.
+    paper_leverage: float = 1.0
 
-    # If a post provides an explicit entry/entry zone, current market price
-    # must remain within this fractional distance (0.03 = 3%) to execute.
+    # If a post provides an explicit entry/entry zone, current mark price must
+    # remain within this fractional distance (0.03 = 3%) to execute.
     entry_max_deviation_pct: float = 0.03
     # If no explicit entry is provided, only very fresh posts may execute.
     # Older posts are still analyzed and measured for research.
     no_entry_max_age_seconds: int = 300
 
-    binance_ws_base: str = 'wss://stream.binance.com:9443/ws'
-    binance_rest_base: str = 'https://api.binance.com'
+    # Binance USD-M Futures only. Mark-price streams are used so research and
+    # paper P&L are aligned with futures rather than spot-market availability.
+    binance_ws_base: str = 'wss://fstream.binance.com/ws'
+    binance_rest_base: str = 'https://fapi.binance.com'
     market_symbols: str = 'btcusdt,ethusdt,solusdt,bnbusdt,xrpusdt,dogeusdt'
 
     # Research telemetry. A small periodic portfolio snapshot powers the equity
