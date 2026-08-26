@@ -1,4 +1,5 @@
 from functools import lru_cache
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,10 +31,16 @@ class Settings(BaseSettings):
     max_asset_exposure_pct: float = 0.10
     min_signal_score: float = 75.0
     max_daily_loss_pct: float = 0.02
+    paper_fee_rate: float = 0.001
+    paper_slippage_rate: float = 0.0005
 
     binance_ws_base: str = 'wss://stream.binance.com:9443/ws'
     binance_rest_base: str = 'https://api.binance.com'
     market_symbols: str = 'btcusdt,ethusdt,solusdt,bnbusdt,xrpusdt,dogeusdt'
+
+    # Research telemetry. A small periodic portfolio snapshot powers the equity
+    # curve and drawdown analytics without requiring exchange/account access.
+    analytics_snapshot_seconds: int = 15
 
     @property
     def watchlist(self) -> list[str]:
