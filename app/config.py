@@ -9,7 +9,8 @@ class Settings(BaseSettings):
     app_env: str = 'development'
     host: str = '0.0.0.0'
     port: int = 8000
-    database_path: str = './data/raeved.db'
+    # Separate futures-only experiment data from any earlier spot paper rows.
+    database_path: str = './data/raeved-futures.db'
 
     deepseek_api_key: str = ''
     deepseek_base_url: str = 'https://api.deepseek.com'
