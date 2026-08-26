@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
-from app.ai import ground_analysis_assets
-from app.models import AIAnalysis, SocialPost
+from app.ai import ground_analysis_assets, ground_trade_plan
+from app.models import AIAnalysis, SocialPost, TradePlanExtraction
 
 
 def _post(text: str) -> SocialPost:
@@ -72,3 +72,76 @@ def test_model_full_name_is_canonicalized_to_ticker():
     grounded = ground_analysis_assets(analysis, _post('#BITCOIN BULL RUN BEGINS.'))
 
     assert grounded.assets == ['BTC']
+
+
+def test_side_price_shorthand_trade_plan_is_kept_when_grounded():
+    post = _post('LONG BTC: 60400\nTP1: 61200\nTP2: 62000\nSL: 59500')
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['BTC'],
+        direction='bullish',
+        trade_plan=TradePlanExtraction(
+            entry_low=60400,
+            entry_high=60400,
+            entry_kind='side_price_shorthand',
+            targets=[61200, 62000],
+            stop_loss=59500,
+        ),
+    )
+
+    analysis = ground_analysis_assets(analysis, post)
+    grounded = ground_trade_plan(analysis, post)
+
+    assert grounded.trade_plan.entry_low == 60400
+    assert grounded.trade_plan.entry_high == 60400
+    assert grounded.trade_plan.entry_kind == 'side_price_shorthand'
+    assert grounded.trade_plan.targets == [61200, 62000]
+    assert grounded.trade_plan.stop_loss == 59500
+
+
+def test_trade_plan_drops_hallucinated_price_not_present_in_post():
+    post = _post('LONG BTC: 60400')
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['BTC'],
+        direction='bullish',
+        trade_plan=TradePlanExtraction(
+            entry_low=60000,
+            entry_high=60000,
+            entry_kind='side_price_shorthand',
+            targets=[65000],
+            stop_loss=58000,
+        ),
+    )
+
+    analysis = ground_analysis_assets(analysis, post)
+    grounded = ground_trade_plan(analysis, post)
+
+    assert grounded.trade_plan.entry_low is None
+    assert grounded.trade_plan.entry_high is None
+    assert grounded.trade_plan.targets == []
+    assert grounded.trade_plan.stop_loss is None
+
+
+def test_trade_plan_keeps_source_leverage_only_when_literal():
+    post = _post('#AIO/USDT LONG\nEntry: 0.4640\nCross 25x-50x')
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['AIO'],
+        direction='bullish',
+        trade_plan=TradePlanExtraction(
+            entry_low=0.4640,
+            entry_high=0.4640,
+            entry_kind='explicit_entry',
+            source_leverage_min=25,
+            source_leverage_max=50,
+            margin_mode='cross',
+        ),
+    )
+
+    analysis = ground_analysis_assets(analysis, post)
+    grounded = ground_trade_plan(analysis, post)
+
+    assert grounded.trade_plan.source_leverage_min == 25
+    assert grounded.trade_plan.source_leverage_max == 50
+    assert grounded.trade_plan.margin_mode == 'cross'
