@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -56,3 +57,18 @@ class PaperTrade(BaseModel):
     fee_usdt: float
     notional_usdt: float
     created_at: datetime = Field(default_factory=utc_now)
+
+
+class RuntimeSettingsUpdate(BaseModel):
+    """Settings that are safe to update while the paper-only app is running."""
+
+    min_signal_score: float | None = Field(default=None, ge=0, le=100)
+    max_position_pct: float | None = Field(default=None, gt=0, le=0.50)
+    max_asset_exposure_pct: float | None = Field(default=None, gt=0, le=1.0)
+    paper_fee_rate: float | None = Field(default=None, ge=0, le=0.05)
+    paper_slippage_rate: float | None = Field(default=None, ge=0, le=0.05)
+    threads_poll_seconds: int | None = Field(default=None, ge=5, le=3600)
+    threads_fetch_limit: int | None = Field(default=None, ge=1, le=50)
+    threads_max_post_age_seconds: int | None = Field(default=None, ge=0, le=86400)
+    threads_watchlist: list[str] | None = None
+    analytics_snapshot_seconds: int | None = Field(default=None, ge=5, le=300)
