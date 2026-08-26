@@ -20,7 +20,9 @@ class Settings(BaseSettings):
     threads_provider: str = 'cli'
     threads_cli_path: str = 'th'
     threads_fetch_limit: int = 10
-    threads_max_post_age_seconds: int = 300
+    # Keep up to one hour of posts for research. Execution has a separate
+    # entry-distance/freshness gate so older posts are not blindly chased.
+    threads_max_post_age_seconds: int = 3600
     threads_access_token: str = ''
     threads_api_base: str = 'https://graph.threads.net'
     threads_watchlist: str = ''
@@ -33,6 +35,13 @@ class Settings(BaseSettings):
     max_daily_loss_pct: float = 0.02
     paper_fee_rate: float = 0.001
     paper_slippage_rate: float = 0.0005
+
+    # If a post provides an explicit entry/entry zone, current market price
+    # must remain within this fractional distance (0.03 = 3%) to execute.
+    entry_max_deviation_pct: float = 0.03
+    # If no explicit entry is provided, only very fresh posts may execute.
+    # Older posts are still analyzed and measured for research.
+    no_entry_max_age_seconds: int = 300
 
     binance_ws_base: str = 'wss://stream.binance.com:9443/ws'
     binance_rest_base: str = 'https://api.binance.com'
