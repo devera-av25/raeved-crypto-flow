@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     max_daily_loss_pct: float = 0.02
 
     binance_ws_base: str = 'wss://stream.binance.com:9443/ws'
+    binance_rest_base: str = 'https://api.binance.com'
     market_symbols: str = 'btcusdt,ethusdt,solusdt,bnbusdt,xrpusdt,dogeusdt'
 
     @property
