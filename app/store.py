@@ -395,10 +395,8 @@ class Store:
         event_groups: dict[str, list[dict]] = defaultdict(list)
         for row in rows:
             source_groups[row['username']].append(row)
-            try:
-                event_type = json.loads(row['analysis_json']).get('event_type', 'other')
-            except (json.JSONDecodeError, TypeError):
-                event_type = 'other'
+            analysis = _analysis_payload(row.get('analysis_json'))
+            event_type = analysis.get('event_type', 'other')
             event_groups[event_type].append(row)
 
         sources = []
@@ -458,17 +456,35 @@ class Store:
 
         recent_outcomes = []
         for row in rows[:75]:
+            analysis = _analysis_payload(row.get('analysis_json'))
+            trade_plan = analysis.get('trade_plan') if isinstance(analysis.get('trade_plan'), dict) else {}
+            direction = row.get('direction') or analysis.get('direction') or 'neutral'
+            call_side = 'LONG' if direction == 'bullish' else 'SHORT' if direction == 'bearish' else 'NONE'
+            trade_count = trade_keys[(row['post_id'], row['symbol'])]
             recent_outcomes.append({
                 'signal_id': row['signal_id'],
                 'post_id': row['post_id'],
                 'username': row['username'],
                 'symbol': row['symbol'],
+                # call_side is the source/model interpretation and is visible
+                # even below the execution threshold. side remains Raeved's
+                # deterministic execution decision.
+                'call_side': call_side,
                 'side': row['side'],
+                'actionable': row['side'] != 'NONE',
                 'score': row['score'],
                 'reason': row['reason'],
-                'direction': row.get('direction'),
+                'direction': direction,
                 'market_supported': bool(row.get('market_supported')),
                 'baseline_price': row.get('baseline_price'),
+                'entry_low': trade_plan.get('entry_low'),
+                'entry_high': trade_plan.get('entry_high'),
+                'entry_kind': trade_plan.get('entry_kind') or 'none',
+                'targets': trade_plan.get('targets') if isinstance(trade_plan.get('targets'), list) else [],
+                'stop_loss': trade_plan.get('stop_loss'),
+                'source_leverage_min': trade_plan.get('source_leverage_min'),
+                'source_leverage_max': trade_plan.get('source_leverage_max'),
+                'margin_mode': trade_plan.get('margin_mode') or 'unspecified',
                 'return_30s': row.get('directional_return_30s'),
                 'return_1m': row.get('directional_return_1m'),
                 'return_5m': row.get('directional_return_5m'),
@@ -476,7 +492,8 @@ class Store:
                 'created_at': row['signal_created_at'],
                 'post_text': row.get('post_text') or '',
                 'post_url': row.get('post_url'),
-                'trades': trade_keys[(row['post_id'], row['symbol'])],
+                'trades': trade_count,
+                'execution_status': 'executed' if trade_count else 'eligible' if row['side'] != 'NONE' else 'research',
             })
 
         return {
@@ -515,6 +532,16 @@ class Store:
             ],
             'recent_outcomes': recent_outcomes,
         }
+
+
+def _analysis_payload(value: str | None) -> dict:
+    if not value:
+        return {}
+    try:
+        payload = json.loads(value)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def _parse_dt(value: str | None) -> datetime | None:
