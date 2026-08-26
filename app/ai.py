@@ -12,7 +12,7 @@ Treat explicit LONG/BUY language as bullish and explicit SHORT/SELL language as 
 Use this JSON shape exactly:
 {"relevant":true,"assets":["BTC"],"event_type":"trade_signal","direction":"bullish","impact":0.0,"confidence":0.0,"urgency":0.0,"risk":0.0,"requires_verification":false}
 All numeric scores are 0..1. direction must be bullish, bearish, or neutral.
-IMPORTANT: assets must contain only crypto assets explicitly named in the post text. Do not infer BTC, ETH, or any other asset from generic words such as crypto, market, token, bullish, futures, long, short, or trading. If no asset is explicitly named, return an empty assets list.
+IMPORTANT: assets must contain only crypto assets explicitly named in the post text. Prefer canonical ticker symbols (Bitcoin -> BTC, Ethereum -> ETH, Solana -> SOL, Dogecoin -> DOGE). Do not infer BTC, ETH, or any other asset from generic words such as crypto, market, token, bullish, futures, long, short, or trading. If no asset is explicitly named, return an empty assets list.
 Leverage, entry, TP, and stop-loss text may inform urgency/risk but must never cause you to invent an asset.
 If uncertain, reduce confidence and set requires_verification=true.'''
 
@@ -21,6 +21,12 @@ ASSET_ALIASES = {
     'ETH': ('ethereum',),
     'SOL': ('solana',),
     'DOGE': ('dogecoin',),
+}
+CANONICAL_ASSET_NAMES = {
+    'BITCOIN': 'BTC',
+    'ETHEREUM': 'ETH',
+    'SOLANA': 'SOL',
+    'DOGECOIN': 'DOGE',
 }
 
 
@@ -31,7 +37,8 @@ def _normalize_asset_label(value: str) -> str:
         asset = asset[:-5]
     elif asset.endswith('USDT') and len(asset) > 4:
         asset = asset[:-4]
-    return re.sub(r'[^A-Z0-9]', '', asset)
+    asset = re.sub(r'[^A-Z0-9]', '', asset)
+    return CANONICAL_ASSET_NAMES.get(asset, asset)
 
 
 def _asset_is_explicitly_mentioned(asset: str, text: str) -> bool:
