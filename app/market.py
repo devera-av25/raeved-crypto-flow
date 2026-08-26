@@ -82,8 +82,6 @@ class BinanceFuturesPriceFeed:
         return snap
 
     async def _listen(self, symbol: str) -> None:
-        # Binance USD-M mark-price stream. 1s cadence is enough for this
-        # research/paper system and avoids tying outcomes to spot availability.
         url = f'{self.ws_base}/{symbol}@markPrice@1s'
         retry_seconds = 1
         while True:
@@ -119,8 +117,3 @@ class BinanceFuturesPriceFeed:
 
     async def close(self) -> None:
         await self.client.aclose()
-
-
-# Temporary import compatibility for callers that have not yet been migrated.
-# Both names now point to the USD-M futures-only implementation.
-BinancePublicPriceFeed = BinanceFuturesPriceFeed
