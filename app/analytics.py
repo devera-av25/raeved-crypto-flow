@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timezone
 
+from .entry import EntryGateResult
 from .models import MarketSnapshot, Signal, SocialPost
 from .store import Store
 
@@ -35,6 +36,7 @@ class OutcomeTracker:
         ai_completed_at: datetime,
         snapshot: MarketSnapshot | None,
         price_ready_at: datetime | None,
+        entry_gate: EntryGateResult | None = None,
     ) -> None:
         baseline_at = datetime.now(timezone.utc) if snapshot else None
         await self.store.create_signal_outcome(
@@ -47,6 +49,7 @@ class OutcomeTracker:
             baseline_at=baseline_at,
             price_ready_at=price_ready_at,
             market_supported=bool(snapshot),
+            entry_gate=entry_gate,
         )
         if not snapshot or not baseline_at:
             return
