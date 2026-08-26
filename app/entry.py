@@ -13,14 +13,14 @@ SIDE_ASSET_PRICE_PATTERNS = (
         r'\b(?:long|short|buy|sell)\b\s*'
         r'(?:[:\-]\s*)?'
         r'(?:[$#]?[A-Za-z][A-Za-z0-9]{1,11}(?:\s*/\s*USDT)?\s*)?'
-        r'(?:@|:|=)?\s*\$?(\d+(?:\.\d+)?)(?!\s*[xX]\b)',
+        r'(?:@|:|=)?\s*\$?(\d+(?:\.\d+)?)(?![\d.])(?!\s*[xX]\b)',
         re.IGNORECASE,
     ),
     # BTC LONG: 60400 / $ETH SHORT @ 2550
     re.compile(
         r'(?:[$#]?[A-Za-z][A-Za-z0-9]{1,11}(?:\s*/\s*USDT)?)\s*'
         r'\b(?:long|short|buy|sell)\b\s*(?:@|:|=)?\s*'
-        r'\$?(\d+(?:\.\d+)?)(?!\s*[xX]\b)',
+        r'\$?(\d+(?:\.\d+)?)(?![\d.])(?!\s*[xX]\b)',
         re.IGNORECASE,
     ),
 )
