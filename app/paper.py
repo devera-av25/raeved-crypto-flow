@@ -7,26 +7,47 @@ from .models import AIAnalysis, PaperTrade, Signal
 
 @dataclass
 class PaperPortfolio:
+    """Simple USD-M futures paper account using one-way signed positions.
+
+    ``cash_usdt`` is the virtual wallet balance. Positive position quantity is
+    LONG and negative quantity is SHORT. Margin is reserved conceptually rather
+    than subtracted from wallet balance; equity = wallet + unrealized P&L.
+    """
+
     cash_usdt: float
+    leverage: float = 1.0
     positions: dict[str, float] = field(default_factory=dict)
     avg_costs: dict[str, float] = field(default_factory=dict)
     realized_pnl_usdt: float = 0.0
-
-    def equity(self, prices: dict[str, float]) -> float:
-        value = self.cash_usdt
-        for symbol, qty in self.positions.items():
-            value += qty * prices.get(symbol, 0.0)
-        return value
 
     def unrealized_pnl(self, prices: dict[str, float]) -> float:
         pnl = 0.0
         for symbol, qty in self.positions.items():
             price = prices.get(symbol)
-            avg_cost = self.avg_costs.get(symbol)
-            if price is None or avg_cost is None:
+            avg_entry = self.avg_costs.get(symbol)
+            if price is None or avg_entry is None:
                 continue
-            pnl += qty * (price - avg_cost)
+            pnl += qty * (price - avg_entry)
         return pnl
+
+    def equity(self, prices: dict[str, float]) -> float:
+        return self.cash_usdt + self.unrealized_pnl(prices)
+
+    def used_margin(self, prices: dict[str, float]) -> float:
+        leverage = max(float(self.leverage), 1.0)
+        return sum(
+            abs(qty * prices.get(symbol, 0.0)) / leverage
+            for symbol, qty in self.positions.items()
+        )
+
+    def available_margin(self, prices: dict[str, float]) -> float:
+        return max(0.0, self.equity(prices) - self.used_margin(prices))
+
+    def gross_notional(self, prices: dict[str, float]) -> float:
+        return sum(abs(qty * prices.get(symbol, 0.0)) for symbol, qty in self.positions.items())
+
+    def net_notional(self, prices: dict[str, float]) -> float:
+        return sum(qty * prices.get(symbol, 0.0) for symbol, qty in self.positions.items())
 
 
 def _asset_to_symbol(asset: str) -> str | None:
@@ -50,7 +71,7 @@ def _asset_to_symbol(asset: str) -> str | None:
 
 
 class SignalEngine:
-    """Deterministic research scoring. AI classifies; code decides whether to simulate."""
+    """Deterministic futures scoring. AI classifies; code decides LONG/SHORT."""
 
     def __init__(self, min_score: float):
         self.min_score = min_score
@@ -58,7 +79,6 @@ class SignalEngine:
     def build(self, post_id: str, username: str, analysis: AIAnalysis) -> list[Signal]:
         if not analysis.relevant or not analysis.assets:
             return []
-        # Penalize uncertainty/risk instead of letting model prose decide execution.
         score = 100 * (
             0.30 * analysis.confidence
             + 0.25 * analysis.impact
@@ -67,12 +87,13 @@ class SignalEngine:
         )
         if analysis.requires_verification:
             score *= 0.75
+
         side = 'NONE'
         if score >= self.min_score:
             if analysis.direction == 'bullish':
-                side = 'BUY'
+                side = 'LONG'
             elif analysis.direction == 'bearish':
-                side = 'SELL'
+                side = 'SHORT'
 
         result: list[Signal] = []
         seen: set[str] = set()
@@ -95,8 +116,13 @@ class SignalEngine:
         return result
 
 
-class PaperExecutor:
-    """Simulation only. This module has no exchange client and cannot place real orders."""
+class FuturesPaperExecutor:
+    """USD-M futures simulation only; it cannot place real exchange orders.
+
+    Raeved uses its own configured leverage. Leverage mentioned by a social
+    source is not mirrored automatically. Position/exposure percentages are
+    treated as margin-allocation limits; notional exposure scales by leverage.
+    """
 
     def __init__(
         self,
@@ -105,57 +131,98 @@ class PaperExecutor:
         max_asset_exposure_pct: float,
         fee_rate: float = 0.001,
         slippage_rate: float = 0.0005,
+        leverage: float = 1.0,
     ):
-        self.portfolio = PaperPortfolio(cash_usdt=starting_cash)
+        self.portfolio = PaperPortfolio(cash_usdt=starting_cash, leverage=max(1.0, float(leverage)))
         self.max_position_pct = max_position_pct
         self.max_asset_exposure_pct = max_asset_exposure_pct
         self.fee_rate = fee_rate
         self.slippage_rate = slippage_rate
+
+    @property
+    def leverage(self) -> float:
+        return self.portfolio.leverage
+
+    @leverage.setter
+    def leverage(self, value: float) -> None:
+        self.portfolio.leverage = max(1.0, float(value))
 
     def simulate(self, signal: Signal, market_price: float, all_prices: dict[str, float]) -> PaperTrade | None:
         if signal.side == 'NONE' or market_price <= 0:
             return None
 
         equity = self.portfolio.equity(all_prices)
-        current_qty = self.portfolio.positions.get(signal.symbol, 0.0)
-        current_value = abs(current_qty * market_price)
-        max_asset_value = equity * self.max_asset_exposure_pct
-        order_budget = min(equity * self.max_position_pct, max(0.0, max_asset_value - current_value))
-        if order_budget <= 0:
+        if equity <= 0:
             return None
 
-        slip = self.slippage_rate if signal.side == 'BUY' else -self.slippage_rate
-        fill_price = market_price * (1 + slip)
-        quantity = order_budget / fill_price
-        fee = order_budget * self.fee_rate
+        leverage = max(self.leverage, 1.0)
+        current_qty = self.portfolio.positions.get(signal.symbol, 0.0)
+        avg_entry = self.portfolio.avg_costs.get(signal.symbol, 0.0)
+        current_notional = abs(current_qty * market_price)
+        order_sign = 1.0 if signal.side == 'LONG' else -1.0
+        same_direction = current_qty == 0 or (current_qty > 0 and order_sign > 0) or (current_qty < 0 and order_sign < 0)
 
-        if signal.side == 'BUY':
-            total_cost = order_budget + fee
-            if total_cost > self.portfolio.cash_usdt:
+        if same_direction:
+            current_margin = current_notional / leverage
+            max_asset_margin = equity * self.max_asset_exposure_pct
+            available_for_asset = max(0.0, max_asset_margin - current_margin)
+            order_margin = min(
+                equity * self.max_position_pct,
+                available_for_asset,
+                self.portfolio.available_margin(all_prices),
+            )
+            if order_margin <= 0:
                 return None
-            previous_cost = current_qty * self.portfolio.avg_costs.get(signal.symbol, 0.0)
-            new_qty = current_qty + quantity
-            self.portfolio.cash_usdt -= total_cost
-            self.portfolio.positions[signal.symbol] = new_qty
-            self.portfolio.avg_costs[signal.symbol] = (previous_cost + total_cost) / new_qty
+            requested_notional = order_margin * leverage
         else:
-            # Paper SELL is spot-only in MVP: never creates a short position.
-            sell_qty = min(max(current_qty, 0.0), quantity)
-            if sell_qty <= 0:
+            # Opposite futures signals reduce/close the existing one-way
+            # position first. A single signal never flips through zero and into
+            # fresh opposite exposure; a later signal can open the new side.
+            requested_notional = min(equity * self.max_position_pct * leverage, current_notional)
+            if requested_notional <= 0:
                 return None
-            quantity = sell_qty
-            proceeds = quantity * fill_price
-            fee = proceeds * self.fee_rate
-            avg_cost = self.portfolio.avg_costs.get(signal.symbol, 0.0)
-            self.portfolio.realized_pnl_usdt += proceeds - fee - (quantity * avg_cost)
-            self.portfolio.cash_usdt += proceeds - fee
-            remaining = current_qty - quantity
-            if remaining <= 1e-12:
+
+        slip = self.slippage_rate if signal.side == 'LONG' else -self.slippage_rate
+        fill_price = market_price * (1 + slip)
+        quantity = requested_notional / fill_price
+
+        if not same_direction:
+            quantity = min(quantity, abs(current_qty))
+        if quantity <= 0:
+            return None
+
+        signed_delta = order_sign * quantity
+        notional = quantity * fill_price
+        fee = notional * self.fee_rate
+        new_qty = current_qty + signed_delta
+        realized = 0.0
+
+        if same_direction:
+            previous_abs = abs(current_qty)
+            new_abs = abs(new_qty)
+            previous_cost = previous_abs * avg_entry
+            self.portfolio.positions[signal.symbol] = new_qty
+            self.portfolio.avg_costs[signal.symbol] = (
+                (previous_cost + quantity * fill_price) / new_abs
+                if new_abs > 0
+                else fill_price
+            )
+        else:
+            closing_qty = quantity
+            # Signed current_qty makes the same formula work for long and short:
+            # long profits when fill > entry, short profits when fill < entry.
+            direction = 1.0 if current_qty > 0 else -1.0
+            realized = closing_qty * (fill_price - avg_entry) * direction
+            if abs(new_qty) <= 1e-12:
                 self.portfolio.positions.pop(signal.symbol, None)
                 self.portfolio.avg_costs.pop(signal.symbol, None)
             else:
-                self.portfolio.positions[signal.symbol] = remaining
-            order_budget = proceeds
+                self.portfolio.positions[signal.symbol] = new_qty
+                # Remaining exposure is still the original side/entry.
+                self.portfolio.avg_costs[signal.symbol] = avg_entry
+
+        self.portfolio.realized_pnl_usdt += realized
+        self.portfolio.cash_usdt += realized - fee
 
         return PaperTrade(
             id=str(uuid.uuid4()),
@@ -166,5 +233,9 @@ class PaperExecutor:
             signal_price=market_price,
             fill_price=fill_price,
             fee_usdt=fee,
-            notional_usdt=order_budget,
+            notional_usdt=notional,
         )
+
+
+# Compatibility name for existing imports; this is now futures-only.
+PaperExecutor = FuturesPaperExecutor
