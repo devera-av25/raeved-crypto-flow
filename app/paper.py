@@ -9,6 +9,7 @@ from .models import AIAnalysis, PaperTrade, Signal
 class PaperPortfolio:
     cash_usdt: float
     positions: dict[str, float] = field(default_factory=dict)
+    avg_costs: dict[str, float] = field(default_factory=dict)
     realized_pnl_usdt: float = 0.0
 
     def equity(self, prices: dict[str, float]) -> float:
@@ -16,6 +17,16 @@ class PaperPortfolio:
         for symbol, qty in self.positions.items():
             value += qty * prices.get(symbol, 0.0)
         return value
+
+    def unrealized_pnl(self, prices: dict[str, float]) -> float:
+        pnl = 0.0
+        for symbol, qty in self.positions.items():
+            price = prices.get(symbol)
+            avg_cost = self.avg_costs.get(symbol)
+            if price is None or avg_cost is None:
+                continue
+            pnl += qty * (price - avg_cost)
+        return pnl
 
 
 def _asset_to_symbol(asset: str) -> str | None:
@@ -87,12 +98,19 @@ class SignalEngine:
 class PaperExecutor:
     """Simulation only. This module has no exchange client and cannot place real orders."""
 
-    def __init__(self, starting_cash: float, max_position_pct: float, max_asset_exposure_pct: float):
+    def __init__(
+        self,
+        starting_cash: float,
+        max_position_pct: float,
+        max_asset_exposure_pct: float,
+        fee_rate: float = 0.001,
+        slippage_rate: float = 0.0005,
+    ):
         self.portfolio = PaperPortfolio(cash_usdt=starting_cash)
         self.max_position_pct = max_position_pct
         self.max_asset_exposure_pct = max_asset_exposure_pct
-        self.fee_rate = 0.001
-        self.slippage_rate = 0.0005
+        self.fee_rate = fee_rate
+        self.slippage_rate = slippage_rate
 
     def simulate(self, signal: Signal, market_price: float, all_prices: dict[str, float]) -> PaperTrade | None:
         if signal.side == 'NONE' or market_price <= 0:
@@ -115,8 +133,11 @@ class PaperExecutor:
             total_cost = order_budget + fee
             if total_cost > self.portfolio.cash_usdt:
                 return None
+            previous_cost = current_qty * self.portfolio.avg_costs.get(signal.symbol, 0.0)
+            new_qty = current_qty + quantity
             self.portfolio.cash_usdt -= total_cost
-            self.portfolio.positions[signal.symbol] = current_qty + quantity
+            self.portfolio.positions[signal.symbol] = new_qty
+            self.portfolio.avg_costs[signal.symbol] = (previous_cost + total_cost) / new_qty
         else:
             # Paper SELL is spot-only in MVP: never creates a short position.
             sell_qty = min(max(current_qty, 0.0), quantity)
@@ -125,8 +146,15 @@ class PaperExecutor:
             quantity = sell_qty
             proceeds = quantity * fill_price
             fee = proceeds * self.fee_rate
+            avg_cost = self.portfolio.avg_costs.get(signal.symbol, 0.0)
+            self.portfolio.realized_pnl_usdt += proceeds - fee - (quantity * avg_cost)
             self.portfolio.cash_usdt += proceeds - fee
-            self.portfolio.positions[signal.symbol] = current_qty - quantity
+            remaining = current_qty - quantity
+            if remaining <= 1e-12:
+                self.portfolio.positions.pop(signal.symbol, None)
+                self.portfolio.avg_costs.pop(signal.symbol, None)
+            else:
+                self.portfolio.positions[signal.symbol] = remaining
             order_budget = proceeds
 
         return PaperTrade(
