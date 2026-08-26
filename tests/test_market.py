@@ -1,24 +1,24 @@
 import httpx
 import pytest
 
-from app.market import BinancePublicPriceFeed
+from app.market import BinanceFuturesPriceFeed
 
 
 @pytest.mark.asyncio
-async def test_dynamic_pair_discovery_uses_public_ticker():
+async def test_dynamic_futures_contract_discovery_uses_premium_index():
     async def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == '/api/v3/ticker/price'
+        assert request.url.path == '/fapi/v1/premiumIndex'
         assert request.url.params['symbol'] == 'LTCUSDT'
-        return httpx.Response(200, json={'symbol': 'LTCUSDT', 'price': '123.45'})
+        return httpx.Response(200, json={'symbol': 'LTCUSDT', 'markPrice': '123.45'})
 
-    feed = BinancePublicPriceFeed(
-        'wss://stream.binance.com:9443/ws',
+    feed = BinanceFuturesPriceFeed(
+        'wss://fstream.binance.com/ws',
         ['btcusdt'],
-        rest_base='https://api.binance.com',
+        rest_base='https://fapi.binance.com',
     )
     await feed.client.aclose()
     feed.client = httpx.AsyncClient(
-        base_url='https://api.binance.com',
+        base_url='https://fapi.binance.com',
         transport=httpx.MockTransport(handler),
     )
 
@@ -35,18 +35,19 @@ async def test_dynamic_pair_discovery_uses_public_ticker():
 
 
 @pytest.mark.asyncio
-async def test_dynamic_pair_discovery_skips_unsupported_pair():
+async def test_dynamic_futures_discovery_skips_unknown_contract():
     async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == '/fapi/v1/premiumIndex'
         return httpx.Response(400, json={'code': -1121, 'msg': 'Invalid symbol.'})
 
-    feed = BinancePublicPriceFeed(
-        'wss://stream.binance.com:9443/ws',
+    feed = BinanceFuturesPriceFeed(
+        'wss://fstream.binance.com/ws',
         [],
-        rest_base='https://api.binance.com',
+        rest_base='https://fapi.binance.com',
     )
     await feed.client.aclose()
     feed.client = httpx.AsyncClient(
-        base_url='https://api.binance.com',
+        base_url='https://fapi.binance.com',
         transport=httpx.MockTransport(handler),
     )
 
