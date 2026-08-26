@@ -39,7 +39,7 @@ class Signal(BaseModel):
     post_id: str
     username: str
     symbol: str
-    side: Literal['BUY', 'SELL', 'NONE']
+    side: Literal['LONG', 'SHORT', 'NONE']
     score: float
     reason: str
     analysis: AIAnalysis
@@ -50,7 +50,7 @@ class PaperTrade(BaseModel):
     id: str
     signal_post_id: str
     symbol: str
-    side: Literal['BUY', 'SELL']
+    side: Literal['LONG', 'SHORT']
     quantity: float
     signal_price: float
     fill_price: float
@@ -67,6 +67,7 @@ class RuntimeSettingsUpdate(BaseModel):
     max_asset_exposure_pct: float | None = Field(default=None, gt=0, le=1.0)
     paper_fee_rate: float | None = Field(default=None, ge=0, le=0.05)
     paper_slippage_rate: float | None = Field(default=None, ge=0, le=0.05)
+    paper_leverage: float | None = Field(default=None, ge=1, le=20)
     threads_poll_seconds: int | None = Field(default=None, ge=5, le=3600)
     threads_fetch_limit: int | None = Field(default=None, ge=1, le=50)
     threads_max_post_age_seconds: int | None = Field(default=None, ge=0, le=86400)
