@@ -1,7 +1,9 @@
 import asyncio
+import json
 import logging
+import shutil
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
@@ -18,6 +20,8 @@ class ThreadsOfficialProvider:
     Authentication is sent in the Authorization header so access tokens never
     appear in request URLs or ordinary HTTP client logs.
     """
+
+    name = 'meta-official-api'
 
     def __init__(
         self,
@@ -78,7 +82,7 @@ class ThreadsOfficialProvider:
                     username=item.get('username') or username,
                     text=item.get('text') or '',
                     created_at=created,
-                    url=item.get('permalink') or f'https://www.threads.net/@{username}',
+                    url=item.get('permalink') or f'https://www.threads.com/@{username}',
                 )
             )
         return result
@@ -103,6 +107,150 @@ class ThreadsOfficialProvider:
             await asyncio.sleep(self.poll_seconds)
 
 
+class ThreadsCliProvider:
+    """Read recent public Threads posts through tamnd/threads-cli.
+
+    The CLI uses Threads' anonymous public crawler surface, so this provider
+    does not need a Meta access token. Only public content is available.
+    """
+
+    name = 'threads-cli-anonymous'
+
+    def __init__(
+        self,
+        cli_path: str,
+        watchlist: list[str],
+        poll_seconds: int = 15,
+        fetch_limit: int = 10,
+        max_post_age_seconds: int = 300,
+    ):
+        self.cli_path = cli_path.strip() or 'th'
+        self.watchlist = watchlist
+        self.poll_seconds = max(5, poll_seconds)
+        self.fetch_limit = max(1, min(fetch_limit, 50))
+        self.max_post_age_seconds = max(0, max_post_age_seconds)
+        self.last_error: str | None = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.watchlist and shutil.which(self.cli_path))
+
+    async def close(self) -> None:
+        return None
+
+    async def fetch_recent(self, username: str) -> list[SocialPost]:
+        executable = shutil.which(self.cli_path)
+        if not executable:
+            self.last_error = f'threads-cli executable not found: {self.cli_path}'
+            raise RuntimeError(self.last_error)
+
+        process = await asyncio.create_subprocess_exec(
+            executable,
+            'profile',
+            username,
+            '--posts',
+            '-n',
+            str(self.fetch_limit),
+            '-o',
+            'json',
+            '--no-cache',
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
+        except TimeoutError:
+            process.kill()
+            await process.communicate()
+            self.last_error = f'threads-cli timed out for @{username}'
+            raise RuntimeError(self.last_error)
+
+        stderr_text = stderr.decode('utf-8', errors='replace').strip()
+        if process.returncode != 0:
+            detail = stderr_text[-800:] or f'exit code {process.returncode}'
+            self.last_error = f'threads-cli error for @{username}: {detail}'
+            raise RuntimeError(self.last_error)
+
+        raw = stdout.decode('utf-8', errors='replace').strip()
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            lines = raw.splitlines()
+            start = next((i for i, line in enumerate(lines) if line.strip().startswith('[')), None)
+            if start is None:
+                self.last_error = f'threads-cli returned invalid JSON for @{username}'
+                raise RuntimeError(self.last_error) from exc
+            try:
+                payload = json.loads('\n'.join(lines[start:]))
+            except json.JSONDecodeError as nested_exc:
+                self.last_error = f'threads-cli returned invalid JSON for @{username}'
+                raise RuntimeError(self.last_error) from nested_exc
+
+        if not isinstance(payload, list):
+            self.last_error = f'threads-cli returned an unexpected payload for @{username}'
+            raise RuntimeError(self.last_error)
+
+        self.last_error = None
+        return self._normalize_items(payload, username)
+
+    def _normalize_items(
+        self,
+        payload: list[dict],
+        username: str,
+        now: datetime | None = None,
+    ) -> list[SocialPost]:
+        now = now or datetime.now(timezone.utc)
+        max_age = timedelta(seconds=self.max_post_age_seconds)
+        result: list[SocialPost] = []
+
+        for item in payload:
+            post_id = str(item.get('id', '')).strip()
+            if not post_id:
+                continue
+
+            created = _parse_timestamp(item.get('timestamp'))
+            if self.max_post_age_seconds and now - created > max_age:
+                continue
+
+            result.append(
+                SocialPost(
+                    id=post_id,
+                    username=item.get('username') or username,
+                    text=item.get('text') or '',
+                    created_at=created,
+                    url=item.get('permalink') or f'https://www.threads.com/@{username}',
+                )
+            )
+
+        # Pinned posts can appear ahead of newer posts on the crawler surface.
+        # Sort by timestamp rather than trusting response order.
+        result.sort(key=lambda post: post.created_at, reverse=True)
+        return result
+
+    async def run(self, on_post: Callable[[SocialPost], Awaitable[None]]) -> None:
+        if not self.watchlist:
+            log.warning('THREADS_WATCHLIST is empty; Threads ingestion is disabled')
+            return
+        if not shutil.which(self.cli_path):
+            self.last_error = f'threads-cli executable not found: {self.cli_path}'
+            log.error(self.last_error)
+            return
+
+        while True:
+            for username in self.watchlist:
+                try:
+                    # fetch_recent is newest-first; process oldest-first so a
+                    # burst of posts is evaluated in chronological order.
+                    for post in reversed(await self.fetch_recent(username)):
+                        await on_post(post)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception('Threads CLI polling failed for @%s', username)
+            await asyncio.sleep(self.poll_seconds)
+
+
 def _parse_timestamp(value: str | None) -> datetime:
     if not value:
         return datetime.now(timezone.utc)
@@ -113,4 +261,4 @@ def _parse_timestamp(value: str | None) -> datetime:
         return datetime.now(timezone.utc)
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
-    return parsed
+    return parsed.astimezone(timezone.utc)
