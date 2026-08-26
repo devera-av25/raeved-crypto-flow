@@ -16,6 +16,7 @@ from .ai import DeepSeekAnalyzer
 from .analytics import OutcomeTracker
 from .config import get_settings
 from .dashboard import dashboard_html
+from .entry import validate_entry_gate
 from .market import BinancePublicPriceFeed
 from .models import RuntimeSettingsUpdate, SocialPost
 from .paper import PaperExecutor, SignalEngine
@@ -93,6 +94,8 @@ def _base_runtime_settings() -> dict:
         'threads_max_post_age_seconds': int(settings.threads_max_post_age_seconds),
         'threads_watchlist': list(settings.watchlist),
         'analytics_snapshot_seconds': int(settings.analytics_snapshot_seconds),
+        'entry_max_deviation_pct': float(settings.entry_max_deviation_pct),
+        'no_entry_max_age_seconds': int(settings.no_entry_max_age_seconds),
     }
 
 
@@ -161,6 +164,41 @@ async def process_post(post: SocialPost) -> None:
             log.info('No Binance USDT market for signal %s; signal stored for research only', signal.symbol)
             continue
         if signal.side == 'NONE':
+            continue
+
+        # A broad ingestion window should not turn into stale-entry chasing.
+        # Explicit entry zones may remain executable for up to the research
+        # window only while market price stays near that zone. Signals without
+        # an explicit entry get a much shorter execution freshness limit.
+        entry_gate = validate_entry_gate(
+            post.text,
+            post.created_at,
+            snap.price,
+            max_entry_deviation_pct=float(runtime_values['entry_max_deviation_pct']),
+            no_entry_max_age_seconds=int(runtime_values['no_entry_max_age_seconds']),
+        )
+        if not entry_gate.passed:
+            zone = (
+                f'{entry_gate.entry_low:g}-{entry_gate.entry_high:g}'
+                if entry_gate.has_explicit_entry
+                else 'none'
+            )
+            distance = (
+                f'{entry_gate.distance_pct:.2f}%'
+                if entry_gate.distance_pct is not None
+                else 'n/a'
+            )
+            log.info(
+                'PAPER SKIP %s %s score=%s entry_gate=%s age=%.1fs entry=%s distance=%s market=%s',
+                signal.side,
+                signal.symbol,
+                signal.score,
+                entry_gate.reason,
+                entry_gate.post_age_seconds,
+                zone,
+                distance,
+                snap.price,
+            )
             continue
 
         prices = {k.upper(): v.price for k, v in market.latest.items()}
@@ -251,6 +289,9 @@ async def health() -> dict:
         'market_symbols_expected': len(settings.symbols),
         'market_symbols_discovered': max(0, len(market.symbols) - len(settings.symbols)),
         'signal_threshold': signals.min_score,
+        'research_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
+        'entry_max_deviation_pct': float(runtime_values['entry_max_deviation_pct']),
+        'no_entry_max_age_seconds': int(runtime_values['no_entry_max_age_seconds']),
     }
 
 
