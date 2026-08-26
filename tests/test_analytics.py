@@ -36,7 +36,7 @@ async def test_signal_outcome_analytics_tracks_returns_and_latency(tmp_path):
         post_id=post.id,
         username=post.username,
         symbol='BTCUSDT',
-        side='BUY',
+        side='LONG',
         score=88.0,
         reason='technical_analysis: bullish',
         analysis=analysis,
@@ -87,12 +87,14 @@ async def test_runtime_settings_persist_and_reset(tmp_path):
         'min_signal_score': 72.0,
         'threads_watchlist': ['alpha', 'beta'],
         'threads_poll_seconds': 30,
+        'paper_leverage': 2.0,
     })
     values = await store.get_runtime_settings()
 
     assert values['min_signal_score'] == 72.0
     assert values['threads_watchlist'] == ['alpha', 'beta']
     assert values['threads_poll_seconds'] == 30
+    assert values['paper_leverage'] == 2.0
 
     await store.clear_runtime_settings()
     assert await store.get_runtime_settings() == {}
