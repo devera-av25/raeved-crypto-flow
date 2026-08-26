@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -127,6 +128,7 @@ async def test_outcome_tracker_refreshes_mark_price_instead_of_reusing_baseline(
         snapshot=MarketSnapshot(symbol='BTCUSDT', price=100.0, event_time=now),
         price_ready_at=now,
     )
+    await asyncio.sleep(0.02)
     await tracker.close()
 
     data = await store.analytics(window_hours=24)
