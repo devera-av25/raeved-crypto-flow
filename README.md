@@ -1,25 +1,67 @@
 # Raeved Crypto Flow
 
-AI-assisted crypto signal research and paper-trading platform.
+AI-assisted crypto social-signal research and paper-trading platform.
 
-## MVP scope
+## Current scope
 
-This branch is deliberately **paper-only**. It consumes public market data and posts from selected public Threads profiles, classifies potentially relevant crypto events with DeepSeek, and simulates spot trades with virtual USDT. There is no authenticated exchange client and no live-order code.
+This branch is deliberately **paper-only**. It consumes public market data and posts from selected public Threads profiles, classifies crypto signals with DeepSeek, measures what the market does after every signal, and simulates spot trades with virtual USDT. There is no authenticated exchange client and no live-order code.
 
-### Pipeline
+### Research pipeline
 
 1. Poll selected public Threads profiles through `tamnd/threads-cli` using Threads' anonymous public crawler surface.
 2. Ignore stale/pinned posts older than the configured freshness window and sort by post timestamp.
 3. Deduplicate posts in SQLite by Threads post ID.
 4. Apply a cheap deterministic crypto/trading relevance pre-filter.
 5. Send candidate posts to DeepSeek V4 Flash in non-thinking JSON mode.
-6. Validate the model response with Pydantic and normalize asset labels such as `$BMT`, `BMT/USDT`, or `BMTUSDT` into one canonical symbol.
+6. Validate model output, verify that returned assets are actually mentioned in the post, and normalize labels such as `$BMT`, `BMT/USDT`, or `BMTUSDT` into one canonical symbol.
 7. Convert analysis into a deterministic signal score.
-8. Read always-on prices from Binance public WebSocket streams.
-9. For AI-detected assets outside the always-on list, verify the USDT pair with Binance's public REST ticker and start a WebSocket listener dynamically.
-10. Simulate a paper trade with position limits, fees and slippage.
-11. Persist posts, signals and trades in SQLite.
-12. Show current paper portfolio and activity at `/`.
+8. Resolve every signal against Binance public market data, including signals below the execution threshold.
+9. Record the market price when the signal becomes actionable/observable, then measure direction-adjusted reactions at `+30s`, `+1m`, `+5m`, and `+15m`.
+10. Record social-detection latency, AI latency, and end-to-end price-ready latency.
+11. Only signals above the configured execution threshold may enter the paper executor.
+12. Simulate spot trades with position/exposure limits, fees, slippage, average cost basis, realized P&L, and no synthetic shorts.
+13. Persist posts, signals, trades, outcomes, equity snapshots, and runtime setting overrides in SQLite.
+14. Explore the experiment through the interactive research terminal at `/`.
+
+## Interactive research terminal
+
+The root page is now an interactive dashboard rather than a static activity list. It refreshes from the analytics API and includes:
+
+- Paper equity, cash, total/realized/unrealized P&L and max drawdown.
+- Signal counts, actionable signals, paper fills and market coverage.
+- `30s / 1m / 5m / 15m` direction-adjusted return statistics.
+- Win rates, averages, medians, best/worst reactions and sample counts.
+- Signal-volume trends.
+- Score-vs-5-minute-return scatter analysis for score calibration.
+- Source leaderboards and detailed account-by-account performance.
+- Event-type performance (for example trade signals vs technical analysis vs price moves).
+- Score-band analysis (`0-39`, `40-59`, `60-74`, `75-84`, `85+`).
+- Open-position value, cost basis, current price, unrealized return and portfolio weight.
+- Time-window, source and minimum-score filters.
+- A Settings workspace for validated runtime configuration.
+
+The terminal uses only local HTML/CSS/JavaScript and the app's own APIs; it does not require a front-end build tool or third-party chart library.
+
+## Runtime-configurable settings
+
+The following paper/research settings can be changed from the Settings tab while the service is running:
+
+- Threads watchlist
+- Threads polling interval
+- Threads fetch limit
+- Maximum accepted post age
+- Minimum signal score
+- Maximum position percentage
+- Maximum per-asset exposure percentage
+- Simulated trading fee
+- Simulated slippage
+- Equity snapshot interval
+
+Runtime changes are validated by Pydantic, persisted in SQLite, and restored after restart. `DELETE /api/settings` (also exposed as **Reset to .env defaults** in the UI) clears those overrides.
+
+Provider/model/database/start-cash settings remain restart-required because they construct long-lived services or portfolio state.
+
+`MAX_DAILY_LOSS_PCT` remains in configuration but is explicitly shown as **not yet enforced** in the UI rather than pretending that guard is active.
 
 ## Threads ingestion
 
@@ -33,23 +75,52 @@ export PATH="$PATH:$(go env GOPATH)/bin"
 th whoami
 ```
 
-Raeved invokes the `th` binary as a subprocess and consumes its JSON output. The provider requests recent posts with a command equivalent to:
+For local development, using an absolute binary path in `.env` avoids shell-PATH differences:
+
+```text
+THREADS_CLI_PATH=/Users/your-user/go/bin/th
+```
+
+Raeved invokes the binary with an argument array and consumes JSON output equivalent to:
 
 ```bash
 th profile <handle> --posts -n 10 -o json --no-cache
 ```
 
-Pinned posts can appear ahead of newer posts on Threads' crawler surface, so Raeved does not trust response order. It parses timestamps, sorts posts, filters stale items, and then relies on SQLite post-ID deduplication before analysis.
+Pinned posts can appear ahead of newer posts on Threads' crawler surface, so Raeved parses timestamps, sorts posts, applies a configurable age gate, and then relies on persistent SQLite post-ID deduplication.
 
-The official Meta Threads API provider is still available as an optional fallback. Set `THREADS_PROVIDER=official` and provide `THREADS_ACCESS_TOKEN` with the required Meta permissions if you want to use it.
+The official Meta Threads API provider is retained as an optional fallback. Set `THREADS_PROVIDER=official` and provide `THREADS_ACCESS_TOKEN` with the required Meta permissions if you want to use it.
 
 ## Dynamic Binance market data
 
-`MARKET_SYMBOLS` defines the always-on public Binance WebSocket streams (BTC, ETH, SOL, BNB, XRP and DOGE by default). Social accounts often mention smaller assets such as BMT, BTR, KAITO, MOVE, LTC or ZEC, so Raeved is not restricted to that static list.
+`MARKET_SYMBOLS` defines always-on public Binance WebSocket streams (BTC, ETH, SOL, BNB, XRP and DOGE by default). Social accounts often mention smaller assets, so Raeved is not restricted to that static list.
 
-When DeepSeek produces a signal for a new asset, Raeved checks `<ASSET>USDT` against Binance's public `/api/v3/ticker/price` endpoint. If the pair exists, that response provides the immediate paper-trading price and Raeved starts a WebSocket listener for the newly discovered pair. Unsupported/non-Binance assets are kept as signals but are not paper-traded.
+For every normalized signal, Raeved checks `<ASSET>USDT` through Binance's public ticker endpoint when a live price is not already available. If the pair exists, the response provides an immediate research baseline and Raeved starts a WebSocket listener for that pair. Unsupported/non-Binance assets remain stored as research signals but are never paper-traded.
 
-This remains completely public/read-only market access; no Binance account or API key is used.
+This is public/read-only market access; no Binance account or API key is used.
+
+## Outcome and latency analytics
+
+Each market-supported signal gets an outcome record even when `side=NONE`. This is intentional: a score of 60 that does not pass a threshold of 75 still needs a measured market outcome if we want to determine whether 75 is a sensible threshold.
+
+The standard reaction windows are:
+
+```text
+baseline -> +30 seconds -> +1 minute -> +5 minutes -> +15 minutes
+```
+
+Returns are stored both as raw market movement and as direction-adjusted research movement. A bearish signal therefore treats a falling market as a positive directional outcome.
+
+Latency metrics include:
+
+```text
+post timestamp -> scraper detection
+AI request start -> AI result
+scraper detection -> market price ready
+post timestamp -> market price ready
+```
+
+These measurements are necessary because a social signal can look predictive at the original post timestamp while being untradeable by the time an automated system detects and processes it.
 
 ## Local setup
 
@@ -60,16 +131,20 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Add your local credentials/configuration to `.env`:
+Example local configuration:
 
 ```text
 DEEPSEEK_API_KEY=...
 THREADS_PROVIDER=cli
-THREADS_CLI_PATH=th
+THREADS_CLI_PATH=/Users/your-user/go/bin/th
 THREADS_WATCHLIST=incomes_sharks,gorillacryptox,alexandrosnguyen.real
 THREADS_POLL_SECONDS=15
 THREADS_FETCH_LIMIT=10
 THREADS_MAX_POST_AGE_SECONDS=300
+MIN_SIGNAL_SCORE=75
+PAPER_FEE_RATE=0.001
+PAPER_SLIPPAGE_RATE=0.0005
+ANALYTICS_SNAPSHOT_SECONDS=15
 BINANCE_REST_BASE=https://api.binance.com
 ```
 
@@ -81,17 +156,18 @@ Run:
 uvicorn app.main:app --reload
 ```
 
-Open `http://localhost:8000` for the dashboard and `http://localhost:8000/health` for runtime status.
+Open:
 
-Expected health metadata when the CLI provider is available:
+- `http://localhost:8000/` — interactive research terminal
+- `http://localhost:8000/health` — runtime health
+- `http://localhost:8000/api/state` — current state/activity
+- `http://localhost:8000/api/analytics` — analytics payload
+- `http://localhost:8000/api/settings` — runtime settings metadata
 
-```json
-{
-  "threads_provider": "threads-cli-anonymous",
-  "threads_configured": true,
-  "threads_last_error": null,
-  "market_provider": "binance-public-websocket+rest-discovery"
-}
+Analytics filters are available as query parameters, for example:
+
+```text
+/api/analytics?window_hours=168&source=gorillacryptox&min_score=60
 ```
 
 ## Tests
@@ -100,32 +176,33 @@ Expected health metadata when the CLI provider is available:
 pytest -q
 ```
 
-The test suite covers paper execution safeguards, AI asset-symbol normalization, official Threads payload normalization, anonymous CLI stale/pinned-post filtering, and dynamic Binance pair discovery.
+The suite covers paper execution safeguards, asset-symbol normalization and hallucination guards, Threads payload normalization, anonymous CLI stale/pinned-post filtering, dynamic Binance pair discovery, outcome analytics, latency calculations, and runtime-settings persistence.
 
 ## Current safeguards
 
 - Paper mode only; no live execution adapter exists.
 - Binance integration is public/read-only market data.
 - Model output is schema validated before use.
+- AI-returned assets must be explicitly present in the source post before they can become signals.
 - AI never determines position size directly.
 - Deterministic minimum signal threshold.
 - Maximum per-trade and per-asset exposure limits.
-- Simulated fees and slippage.
+- Configurable simulated fees and slippage.
 - Spot-only simulated sells; no leverage or synthetic shorts.
 - Threads post IDs are deduplicated before analysis/trading.
-- Stale/pinned Threads posts are filtered by age before entering the pipeline.
-- AI asset labels are normalized/deduplicated before market lookup.
-- Unknown Binance pairs are verified before a dynamic WebSocket listener is started.
+- Stale/pinned Threads posts are filtered by age before entering the live experiment.
+- Unknown Binance pairs are verified before dynamic WebSocket monitoring.
+- Low-score signals are measured for research but cannot execute.
 
-## Known MVP limitations
+## Known limitations / next research work
 
-- Public-profile monitoring is polling based; it is not a guaranteed push/streaming feed.
-- The anonymous crawler surface can change if Threads changes its public/server-rendered pages.
-- `threads-cli` only sees content exposed publicly; private/login-walled content is unavailable.
-- Assets without a Binance USDT spot pair can be analyzed/stored but cannot be paper-traded by the current executor.
-- The portfolio is kept in memory while trades/posts are persisted; restart-safe portfolio reconstruction is a planned next step.
-- The first signal formula is an experiment baseline, not a validated profitable strategy.
-- Historical replay, source reputation scoring, market-reaction windows, drawdown gates and richer analytics remain to be added.
+- The anonymous Threads crawler surface can change if Threads changes its public/server-rendered pages.
+- `threads-cli` only sees public content; private/login-walled content is unavailable.
+- Portfolio state is still in memory; restart-safe portfolio reconstruction is the next reliability milestone.
+- Daily-loss runtime enforcement and stronger drawdown gates are not implemented yet.
+- Current reaction windows are fixed to 30s/1m/5m/15m for experiment comparability.
+- Source reputation weighting and event-specific thresholds should be derived from collected evidence rather than hard-coded prematurely.
+- Historical replay/backtesting and already-moved checks remain future research milestones.
 
 ## Docker
 
@@ -133,8 +210,8 @@ The Dockerfile builds and includes `threads-cli` v0.1.1 in a separate Go build s
 
 ## Promotion path
 
-The intended progression is:
+The intended progression remains:
 
 `paper -> shadow -> micro-live -> limited-live -> production`
 
-Live execution should only be introduced after measurable profitability, drawdown, signal-quality and operational-reliability gates are defined and met.
+No live execution should be introduced until measurable profitability, drawdown, signal-quality, latency, source-quality and operational-reliability gates are defined and met.
