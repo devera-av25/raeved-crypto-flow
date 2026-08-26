@@ -2,7 +2,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.models import AIAnalysis, Signal, SocialPost
+import app.analytics as analytics_module
+from app.analytics import OutcomeTracker
+from app.models import AIAnalysis, MarketSnapshot, Signal, SocialPost
 from app.store import Store
 
 
@@ -76,6 +78,63 @@ async def test_signal_outcome_analytics_tracks_returns_and_latency(tmp_path):
     assert data['latency']['detection_avg_s'] == 5.0
     assert data['latency']['ai_avg_s'] == 1.0
     assert data['equity_curve'][-1]['equity_usdt'] == 100500.0
+
+
+@pytest.mark.asyncio
+async def test_outcome_tracker_refreshes_mark_price_instead_of_reusing_baseline(tmp_path, monkeypatch):
+    store = Store(str(tmp_path / 'fresh-outcomes.db'))
+    await store.init()
+    now = datetime.now(timezone.utc)
+    post = SocialPost(
+        id='post-refresh',
+        username='source_a',
+        text='$BTC LONG',
+        created_at=now,
+        detected_at=now,
+    )
+    await store.save_post_if_new(post)
+    analysis = AIAnalysis(relevant=True, assets=['BTC'], direction='bullish')
+    signal = Signal(
+        post_id=post.id,
+        username=post.username,
+        symbol='BTCUSDT',
+        side='LONG',
+        score=90,
+        reason='trade_signal: bullish',
+        analysis=analysis,
+        created_at=now,
+    )
+    signal_id = await store.save_signal(signal)
+
+    class FakeMarket:
+        def __init__(self):
+            self.calls = 0
+
+        async def refresh_price(self, symbol):
+            self.calls += 1
+            return MarketSnapshot(symbol=symbol, price=101.0 + self.calls, event_time=datetime.now(timezone.utc))
+
+    market = FakeMarket()
+    tracker = OutcomeTracker(store, market)
+    monkeypatch.setattr(analytics_module, 'OUTCOME_WINDOWS', ((0, '30s'), (0, '1m'), (0, '5m'), (0, '15m')))
+
+    await tracker.register(
+        signal_id=signal_id,
+        signal=signal,
+        post=post,
+        ai_started_at=now,
+        ai_completed_at=now,
+        snapshot=MarketSnapshot(symbol='BTCUSDT', price=100.0, event_time=now),
+        price_ready_at=now,
+    )
+    await tracker.close()
+
+    data = await store.analytics(window_hours=24)
+    assert market.calls == 4
+    assert data['horizons']['30s']['avg_pct'] == 2.0
+    assert data['horizons']['1m']['avg_pct'] == 3.0
+    assert data['horizons']['5m']['avg_pct'] == 4.0
+    assert data['horizons']['15m']['avg_pct'] == 5.0
 
 
 @pytest.mark.asyncio
