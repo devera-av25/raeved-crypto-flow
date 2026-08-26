@@ -9,7 +9,8 @@ async def test_threads_profile_posts_are_normalized():
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == '/profile_posts'
         assert request.url.params['username'] == 'example'
-        assert request.url.params['access_token'] == 'token'
+        assert 'access_token' not in request.url.params
+        assert request.headers['Authorization'] == 'Bearer token'
         return httpx.Response(
             200,
             json={
@@ -31,6 +32,7 @@ async def test_threads_profile_posts_are_normalized():
     await provider.client.aclose()
     provider.client = httpx.AsyncClient(
         base_url='https://graph.threads.net',
+        headers={'Authorization': 'Bearer token'},
         transport=httpx.MockTransport(handler),
     )
 
