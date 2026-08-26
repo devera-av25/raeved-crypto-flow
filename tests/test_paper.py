@@ -22,6 +22,7 @@ def test_high_quality_signal_creates_paper_buy():
     assert trade.notional_usdt <= 3000.01
     assert paper.portfolio.cash_usdt < 100000
     assert paper.portfolio.positions['BTCUSDT'] > 0
+    assert paper.portfolio.avg_costs['BTCUSDT'] > trade.fill_price
 
 
 def test_sell_never_opens_short_position():
@@ -48,3 +49,31 @@ def test_asset_labels_are_normalized_and_deduplicated():
     signals = engine.build('p4', 'source', analysis)
 
     assert [signal.symbol for signal in signals] == ['BMTUSDT', 'KAITOUSDT']
+
+
+def test_paper_fee_and_slippage_are_configurable():
+    engine = SignalEngine(min_score=0)
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['BTC'],
+        direction='bullish',
+        confidence=1,
+        impact=1,
+        urgency=1,
+        risk=0,
+    )
+    signal = engine.build('p5', 'source', analysis)[0]
+    paper = PaperExecutor(
+        starting_cash=10000,
+        max_position_pct=.10,
+        max_asset_exposure_pct=.50,
+        fee_rate=.002,
+        slippage_rate=.001,
+    )
+
+    trade = paper.simulate(signal, market_price=100, all_prices={'BTCUSDT': 100})
+
+    assert trade is not None
+    assert trade.fill_price == 100.1
+    assert trade.fee_usdt == 2.0
+    assert paper.portfolio.avg_costs['BTCUSDT'] > trade.fill_price
