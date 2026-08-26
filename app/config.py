@@ -14,8 +14,10 @@ class Settings(BaseSettings):
     deepseek_base_url: str = 'https://api.deepseek.com'
     deepseek_model: str = 'deepseek-v4-flash'
 
-    x_watchlist: str = 'elonmusk,cz_binance,VitalikButerin'
-    x_poll_seconds: int = 15
+    threads_access_token: str = ''
+    threads_api_base: str = 'https://graph.threads.net'
+    threads_watchlist: str = ''
+    threads_poll_seconds: int = 15
 
     starting_cash_usdt: float = 100000.0
     max_position_pct: float = 0.03
@@ -28,7 +30,7 @@ class Settings(BaseSettings):
 
     @property
     def watchlist(self) -> list[str]:
-        return [x.strip().lstrip('@') for x in self.x_watchlist.split(',') if x.strip()]
+        return [x.strip().lstrip('@') for x in self.threads_watchlist.split(',') if x.strip()]
 
     @property
     def symbols(self) -> list[str]:
