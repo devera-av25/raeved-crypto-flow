@@ -35,10 +35,7 @@ class PaperPortfolio:
 
     def used_margin(self, prices: dict[str, float]) -> float:
         leverage = max(float(self.leverage), 1.0)
-        return sum(
-            abs(qty * prices.get(symbol, 0.0)) / leverage
-            for symbol, qty in self.positions.items()
-        )
+        return sum(abs(qty * prices.get(symbol, 0.0)) / leverage for symbol, qty in self.positions.items())
 
     def available_margin(self, prices: dict[str, float]) -> float:
         return max(0.0, self.equity(prices) - self.used_margin(prices))
@@ -52,18 +49,12 @@ class PaperPortfolio:
 
 def _asset_to_symbol(asset: str) -> str | None:
     """Normalize model asset labels such as `$BMT`, `BMT/USDT` or `BMTUSDT`."""
-
     value = str(asset).strip().upper().lstrip('$#')
     value = re.sub(r'\s+', '', value)
-    if value.endswith('/USDT'):
-        value = value[:-5]
-    elif value.endswith('-USDT'):
-        value = value[:-5]
-    elif value.endswith('_USDT'):
+    if value.endswith('/USDT') or value.endswith('-USDT') or value.endswith('_USDT'):
         value = value[:-5]
     elif value.endswith('USDT') and len(value) > 4:
         value = value[:-4]
-
     value = re.sub(r'[^A-Z0-9]', '', value)
     if not value or value == 'USDT':
         return None
@@ -117,12 +108,7 @@ class SignalEngine:
 
 
 class FuturesPaperExecutor:
-    """USD-M futures simulation only; it cannot place real exchange orders.
-
-    Raeved uses its own configured leverage. Leverage mentioned by a social
-    source is not mirrored automatically. Position/exposure percentages are
-    treated as margin-allocation limits; notional exposure scales by leverage.
-    """
+    """USD-M futures simulation only; it cannot place real exchange orders."""
 
     def __init__(
         self,
@@ -165,19 +151,16 @@ class FuturesPaperExecutor:
         if same_direction:
             current_margin = current_notional / leverage
             max_asset_margin = equity * self.max_asset_exposure_pct
-            available_for_asset = max(0.0, max_asset_margin - current_margin)
             order_margin = min(
                 equity * self.max_position_pct,
-                available_for_asset,
+                max(0.0, max_asset_margin - current_margin),
                 self.portfolio.available_margin(all_prices),
             )
             if order_margin <= 0:
                 return None
             requested_notional = order_margin * leverage
         else:
-            # Opposite futures signals reduce/close the existing one-way
-            # position first. A single signal never flips through zero and into
-            # fresh opposite exposure; a later signal can open the new side.
+            # Opposite signals reduce/close the existing one-way position first.
             requested_notional = min(equity * self.max_position_pct * leverage, current_notional)
             if requested_notional <= 0:
                 return None
@@ -185,7 +168,6 @@ class FuturesPaperExecutor:
         slip = self.slippage_rate if signal.side == 'LONG' else -self.slippage_rate
         fill_price = market_price * (1 + slip)
         quantity = requested_notional / fill_price
-
         if not same_direction:
             quantity = min(quantity, abs(current_qty))
         if quantity <= 0:
@@ -202,23 +184,15 @@ class FuturesPaperExecutor:
             new_abs = abs(new_qty)
             previous_cost = previous_abs * avg_entry
             self.portfolio.positions[signal.symbol] = new_qty
-            self.portfolio.avg_costs[signal.symbol] = (
-                (previous_cost + quantity * fill_price) / new_abs
-                if new_abs > 0
-                else fill_price
-            )
+            self.portfolio.avg_costs[signal.symbol] = (previous_cost + quantity * fill_price) / new_abs
         else:
-            closing_qty = quantity
-            # Signed current_qty makes the same formula work for long and short:
-            # long profits when fill > entry, short profits when fill < entry.
             direction = 1.0 if current_qty > 0 else -1.0
-            realized = closing_qty * (fill_price - avg_entry) * direction
+            realized = quantity * (fill_price - avg_entry) * direction
             if abs(new_qty) <= 1e-12:
                 self.portfolio.positions.pop(signal.symbol, None)
                 self.portfolio.avg_costs.pop(signal.symbol, None)
             else:
                 self.portfolio.positions[signal.symbol] = new_qty
-                # Remaining exposure is still the original side/entry.
                 self.portfolio.avg_costs[signal.symbol] = avg_entry
 
         self.portfolio.realized_pnl_usdt += realized
@@ -235,7 +209,3 @@ class FuturesPaperExecutor:
             fee_usdt=fee,
             notional_usdt=notional,
         )
-
-
-# Compatibility name for existing imports; this is now futures-only.
-PaperExecutor = FuturesPaperExecutor
