@@ -24,7 +24,11 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 settings = get_settings()
 store = Store(settings.database_path)
-market = BinancePublicPriceFeed(settings.binance_ws_base, settings.symbols)
+market = BinancePublicPriceFeed(
+    settings.binance_ws_base,
+    settings.symbols,
+    rest_base=settings.binance_rest_base,
+)
 ai = DeepSeekAnalyzer(settings.deepseek_api_key, settings.deepseek_base_url, settings.deepseek_model)
 signals = SignalEngine(settings.min_signal_score)
 paper = PaperExecutor(settings.starting_cash_usdt, settings.max_position_pct, settings.max_asset_exposure_pct)
@@ -77,9 +81,15 @@ async def process_post(post: SocialPost) -> None:
         await store.save_signal(signal)
         if signal.side == 'NONE':
             continue
-        snap = market.get(signal.symbol.lower())
+
+        # Social accounts frequently mention altcoins outside the always-on
+        # watchlist. Resolve those pairs against Binance public market data on
+        # demand, then keep valid pairs streaming over WebSocket.
+        snap = await market.ensure_price(signal.symbol)
         if not snap:
+            log.info('No Binance USDT market for signal %s; signal stored only', signal.symbol)
             continue
+
         prices = {k.upper(): v.price for k, v in market.latest.items()}
         trade = paper.simulate(signal, snap.price, prices)
         if trade:
@@ -98,6 +108,7 @@ async def lifespan(app: FastAPI):
         task.cancel()
     await asyncio.gather(*app.state.tasks, return_exceptions=True)
     await social.close()
+    await market.close()
     await ai.close()
 
 
@@ -113,9 +124,10 @@ async def health() -> dict:
         'threads_provider': social.name,
         'threads_configured': social.configured,
         'threads_last_error': social.last_error,
-        'market_provider': 'binance-public-websocket',
+        'market_provider': 'binance-public-websocket+rest-discovery',
         'market_symbols_live': len(market.latest),
         'market_symbols_expected': len(settings.symbols),
+        'market_symbols_discovered': max(0, len(market.symbols) - len(settings.symbols)),
     }
 
 
