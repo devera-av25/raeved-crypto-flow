@@ -1,119 +1,180 @@
 # Raeved Crypto Flow
 
-AI-assisted crypto social-signal research and paper-trading platform.
+AI-assisted **crypto futures** social-signal research and paper-trading platform.
 
 ## Current scope
 
-This branch is deliberately **paper-only**. It consumes public market data and posts from selected public Threads profiles, classifies crypto signals with DeepSeek, measures what the market does after every signal, and simulates spot trades with virtual USDT. There is no authenticated exchange client and no live-order code.
+Raeved is deliberately **Binance USD-M Futures paper-only**. It consumes public Threads posts and public Binance futures market data, classifies futures-oriented crypto signals with DeepSeek, measures what futures mark prices do after every signal, and simulates LONG/SHORT positions with virtual USDT.
 
-### Research pipeline
+There is no spot-trading path, no authenticated exchange client, and no live-order code.
 
-1. Poll selected public Threads profiles through `tamnd/threads-cli` using Threads' anonymous public crawler surface.
-2. Keep posts inside the configured research window (one hour by default), reject older pinned/stale posts, and sort by post timestamp.
-3. Deduplicate posts in SQLite by Threads post ID.
-4. Apply a cheap deterministic crypto/trading relevance pre-filter.
-5. Send candidate posts to DeepSeek V4 Flash in non-thinking JSON mode.
-6. Validate model output, verify that returned assets are actually mentioned in the post, and normalize labels such as `$BMT`, `BMT/USDT`, or `BMTUSDT` into one canonical symbol.
-7. Convert analysis into a deterministic signal score.
-8. Resolve every signal against Binance public market data, including signals below the execution threshold.
-9. Record the market price when the signal becomes observable, then measure direction-adjusted reactions at `+30s`, `+1m`, `+5m`, and `+15m`.
-10. Record social-detection latency, AI latency, and end-to-end price-ready latency.
-11. Only signals above the configured execution threshold may enter the paper executor.
-12. Before execution, apply a stale-entry guard: explicit entry/entry-zone posts must still be close to current market, while posts with no explicit entry must still be very fresh.
-13. Simulate spot trades with position/exposure limits, fees, slippage, average cost basis, realized P&L, and no synthetic shorts.
-14. Persist posts, signals, trades, outcomes, equity snapshots, and runtime setting overrides in SQLite.
+## Futures-first research pipeline
+
+1. Poll selected public Threads profiles through `tamnd/threads-cli`.
+2. Keep posts inside the configurable research window (1 hour by default), sort by timestamp, and deduplicate by Threads post ID.
+3. Apply a cheap deterministic crypto/futures relevance pre-filter.
+4. Send candidate posts to DeepSeek V4 Flash in non-thinking JSON mode.
+5. Validate model output and require every AI-returned asset to be explicitly grounded in the source post.
+6. Normalize `$BMT`, `BMT/USDT`, and `BMTUSDT` into canonical `BMTUSDT` futures symbols.
+7. Convert bullish/bearish analysis into deterministic `LONG` / `SHORT` / `NONE` signals.
+8. Resolve every signal against **Binance USD-M Futures**, not Binance Spot.
+9. Use the public futures premium-index endpoint for immediate **mark price** discovery and start a public mark-price WebSocket stream for dynamically discovered contracts.
+10. Record market outcomes at `+30s`, `+1m`, `+5m`, and `+15m`, including signals below the execution threshold.
+11. Record social-detection latency, AI latency, and post-to-mark-price latency.
+12. For actionable signals, validate that current mark price has not moved too far from an explicit source entry zone. Posts without an entry have a shorter execution-age gate.
+13. Simulate USD-M futures LONG/SHORT positions with virtual margin, fees, slippage, configurable leverage, position limits, and per-asset margin limits.
+14. Persist posts, signals, trades, outcomes, equity snapshots, and runtime settings in SQLite.
 15. Explore the experiment through the interactive research terminal at `/`.
+
+## Binance USD-M Futures only
+
+The market layer intentionally uses:
+
+```text
+REST:      https://fapi.binance.com
+WebSocket: wss://fstream.binance.com/ws
+```
+
+Dynamic discovery checks the Binance USD-M Futures contract through:
+
+```text
+/fapi/v1/premiumIndex?symbol=<ASSET>USDT
+```
+
+and uses `markPrice` as the research/paper baseline. Newly discovered valid contracts are streamed through:
+
+```text
+<symbol>@markPrice@1s
+```
+
+The six configured `MARKET_SYMBOLS` are only always-on futures feeds. Raeved is not restricted to those assets; any AI-grounded USD-M futures contract can be discovered dynamically.
+
+A contract is shown as unsupported only when the current Binance USD-M Futures public API cannot resolve it.
+
+## Futures paper account
+
+Raeved uses a one-way signed-position model:
+
+```text
+positive quantity = LONG
+negative quantity = SHORT
+```
+
+Virtual account equity is:
+
+```text
+wallet balance + unrealized futures P&L
+```
+
+Margin is reserved conceptually rather than treated like a spot purchase. `MAX_POSITION_PCT` and `MAX_ASSET_EXPOSURE_PCT` therefore represent **margin allocation limits**. Notional exposure scales with `PAPER_LEVERAGE`.
+
+Example with:
+
+```text
+wallet equity        $100,000
+MAX_POSITION_PCT     3%
+PAPER_LEVERAGE       2x
+```
+
+A new signal can allocate up to roughly `$3,000` margin / `$6,000` notional before asset-exposure and available-margin limits.
+
+Opposite signals reduce/close the current one-way position first. A single signal does not flip through zero into a new opposite position; a later signal can open the new side.
+
+### Leverage policy
+
+Raeved does **not** blindly mirror leverage written by a source. A post may advertise `25x`, `50x`, etc., but the simulator uses the locally configured `PAPER_LEVERAGE`.
+
+Default:
+
+```text
+PAPER_LEVERAGE=1
+```
+
+This can be changed through runtime settings up to the current validation cap of `20x`, but conservative leverage is recommended while the strategy is still being measured.
+
+Liquidation modeling and funding-payment accounting are not implemented yet and are explicitly reported as current limitations.
+
+## Stale-entry protection
+
+The research window and execution window are intentionally different.
+
+Default:
+
+```text
+THREADS_MAX_POST_AGE_SECONDS=3600
+ENTRY_MAX_DEVIATION_PCT=0.03
+NO_ENTRY_MAX_AGE_SECONDS=300
+```
+
+That means a post may still be researched for up to one hour, but execution is stricter:
+
+- If an explicit `ENTRY` or entry zone exists, the current futures mark price must remain within the configured deviation from that zone.
+- If no explicit entry exists, the post can only execute while younger than `NO_ENTRY_MAX_AGE_SECONDS`.
+- Failed entry validation never removes the research signal or its market-outcome measurements.
+
+This prevents a one-hour research window from becoming a one-hour chase window.
+
+## Outcome and latency analytics
+
+Each market-supported futures signal gets an outcome record even when `side=NONE`. This lets Raeved measure whether score thresholds are actually calibrated.
+
+Standard reaction windows:
+
+```text
+mark-price baseline -> +30s -> +1m -> +5m -> +15m
+```
+
+Returns are stored both raw and direction-adjusted. A falling futures price is therefore a positive directional outcome for a bearish/SHORT signal.
+
+Latency metrics include:
+
+```text
+post timestamp -> scraper detection
+AI request start -> AI result
+scraper detection -> futures mark price ready
+post timestamp -> futures mark price ready
+```
 
 ## Interactive research terminal
 
-The root page is now an interactive dashboard rather than a static activity list. It refreshes from the analytics API and includes:
+The root page provides the experiment dashboard and runtime settings, including:
 
-- Paper equity, cash, total/realized/unrealized P&L and max drawdown.
-- Signal counts, actionable signals, paper fills and market coverage.
-- `30s / 1m / 5m / 15m` direction-adjusted return statistics.
-- Win rates, averages, medians, best/worst reactions and sample counts.
-- Signal-volume trends.
-- Score-vs-5-minute-return scatter analysis for score calibration.
-- Source leaderboards and detailed account-by-account performance.
-- Event-type performance (for example trade signals vs technical analysis vs price moves).
-- Score-band analysis (`0-39`, `40-59`, `60-74`, `75-84`, `85+`).
-- Open-position value, cost basis, current price, unrealized return and portfolio weight.
-- Time-window, source and minimum-score filters.
-- A Settings workspace for validated runtime configuration.
+- Futures paper equity and P&L
+- Signals and futures paper fills
+- 30s / 1m / 5m / 15m reaction statistics
+- Win rates, averages, medians, best/worst reactions
+- Signal-volume trend
+- Score-vs-return calibration
+- Source leaderboards
+- Event-type and score-band analytics
+- Open position analytics
+- Runtime watchlist, signal threshold, margin limits, fees/slippage, leverage, research-window and stale-entry controls
 
-The terminal uses only local HTML/CSS/JavaScript and the app's own APIs; it does not require a front-end build tool or third-party chart library.
+The UI is self-contained HTML/CSS/JavaScript and requires no front-end build step.
 
 ## Runtime-configurable settings
 
-The following paper/research settings can be changed while the service is running:
+The backend supports validated hot updates for:
 
 - Threads watchlist
 - Threads polling interval
 - Threads fetch limit
-- Maximum accepted post age / research window
+- Research post-age window
 - Minimum signal score
-- Maximum position percentage
-- Maximum per-asset exposure percentage
+- Maximum margin allocation per signal
+- Maximum per-asset margin exposure
+- Paper leverage
 - Simulated trading fee
 - Simulated slippage
+- Maximum distance from explicit entry zone
+- Maximum execution age without explicit entry
 - Equity snapshot interval
-- Maximum distance from an explicit entry zone before execution is blocked
-- Maximum execution age for posts that do not provide an explicit entry
 
-Runtime changes are validated by Pydantic, persisted in SQLite, and restored after restart. `DELETE /api/settings` clears those overrides.
-
-Provider/model/database/start-cash settings remain restart-required because they construct long-lived services or portfolio state.
-
-`MAX_DAILY_LOSS_PCT` remains in configuration but is explicitly shown as **not yet enforced** rather than pretending that guard is active.
-
-## One-hour research window and stale-entry protection
-
-Raeved keeps public posts for up to one hour by default:
-
-```text
-THREADS_MAX_POST_AGE_SECONDS=3600
-```
-
-That wider window is for **research coverage**, not permission to blindly chase old entries.
-
-When a post includes an explicitly labelled entry or entry zone, Raeved parses only numbers attached to `ENTRY` lines and compares the current Binance price with that zone. The default tolerance is 3%:
-
-```text
-ENTRY_MAX_DEVIATION_PCT=0.03
-```
-
-Examples:
-
-```text
-ENTRY PRICE: 0.02480
-2nd ENTRY: 0.02410
-```
-
-becomes an entry zone of `0.02410–0.02480`.
-
-```text
-ENTRY Zone: 0.08700/0.08200
-```
-
-becomes `0.08200–0.08700`.
-
-If current market is inside the zone, entry distance is 0%. If it is outside the zone, Raeved measures the percentage distance to the nearest zone boundary. An actionable signal is paper-executed only when that distance is at or below the configured tolerance.
-
-Posts with no explicit entry are treated differently. They can still be researched for the full one-hour window, but paper execution is limited to a much shorter freshness window by default:
-
-```text
-NO_ENTRY_MAX_AGE_SECONDS=300
-```
-
-So a 40-minute-old `Buy MOVE now` post is still analyzed and measured, but is not paper-traded. A 40-minute-old post with a clearly stated entry zone may still trade only if current market remains close enough to that zone.
-
-This keeps signal coverage broad while separating **research freshness** from **execution freshness**.
+Runtime settings are persisted in SQLite and restored after restart.
 
 ## Threads ingestion
 
-The default MVP provider is `threads-cli`, an Apache-2.0-licensed third-party project that reads public Threads pages anonymously. It does not require a Meta login, Threads access token, or Meta App Review for public content.
-
-Install it locally with Go:
+Install `threads-cli` locally with Go:
 
 ```bash
 go install github.com/tamnd/threads-cli/cmd/th@v0.1.1
@@ -121,52 +182,19 @@ export PATH="$PATH:$(go env GOPATH)/bin"
 th whoami
 ```
 
-For local development, using an absolute binary path in `.env` avoids shell-PATH differences:
+Using an absolute path in `.env` avoids shell-PATH differences:
 
 ```text
 THREADS_CLI_PATH=/Users/your-user/go/bin/th
 ```
 
-Raeved invokes the binary with an argument array and consumes JSON output equivalent to:
+Raeved invokes:
 
 ```bash
 th profile <handle> --posts -n 10 -o json --no-cache
 ```
 
-Pinned posts can appear ahead of newer posts on Threads' crawler surface, so Raeved parses timestamps, sorts posts, applies a configurable age gate, and then relies on persistent SQLite post-ID deduplication.
-
-The official Meta Threads API provider is retained as an optional fallback. Set `THREADS_PROVIDER=official` and provide `THREADS_ACCESS_TOKEN` with the required Meta permissions if you want to use it.
-
-## Dynamic Binance market data
-
-`MARKET_SYMBOLS` defines always-on public Binance WebSocket streams (BTC, ETH, SOL, BNB, XRP and DOGE by default). Social accounts often mention smaller assets, so Raeved is not restricted to that static list.
-
-For every normalized signal, Raeved checks `<ASSET>USDT` through Binance's public ticker endpoint when a live price is not already available. If the pair exists, the response provides an immediate research baseline and Raeved starts a WebSocket listener for that pair. Unsupported/non-Binance assets remain stored as research signals but are never paper-traded.
-
-This is public/read-only market access; no Binance account or API key is used.
-
-## Outcome and latency analytics
-
-Each market-supported signal gets an outcome record even when `side=NONE`. This is intentional: a score of 60 that does not pass a threshold of 75 still needs a measured market outcome if we want to determine whether 75 is a sensible threshold.
-
-The standard reaction windows are:
-
-```text
-baseline -> +30 seconds -> +1 minute -> +5 minutes -> +15 minutes
-```
-
-Returns are stored both as raw market movement and as direction-adjusted research movement. A bearish signal therefore treats a falling market as a positive directional outcome.
-
-Latency metrics include:
-
-```text
-post timestamp -> scraper detection
-AI request start -> AI result
-scraper detection -> market price ready
-post timestamp -> market price ready
-```
-
-These measurements are necessary because a social signal can look predictive at the original post timestamp while being untradeable by the time an automated system detects and processes it.
+Pinned posts can appear ahead of newer posts, so Raeved parses timestamps and sorts them before applying the research-age gate.
 
 ## Local setup
 
@@ -177,7 +205,7 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Example local configuration:
+Example:
 
 ```text
 DEEPSEEK_API_KEY=...
@@ -185,15 +213,16 @@ THREADS_PROVIDER=cli
 THREADS_CLI_PATH=/Users/your-user/go/bin/th
 THREADS_WATCHLIST=incomes_sharks,gorillacryptox,alexandrosnguyen.real
 THREADS_POLL_SECONDS=15
-THREADS_FETCH_LIMIT=10
+THREADS_FETCH_LIMIT=20
 THREADS_MAX_POST_AGE_SECONDS=3600
 MIN_SIGNAL_SCORE=75
-ENTRY_MAX_DEVIATION_PCT=0.03
-NO_ENTRY_MAX_AGE_SECONDS=300
+PAPER_LEVERAGE=1
 PAPER_FEE_RATE=0.001
 PAPER_SLIPPAGE_RATE=0.0005
-ANALYTICS_SNAPSHOT_SECONDS=15
-BINANCE_REST_BASE=https://api.binance.com
+ENTRY_MAX_DEVIATION_PCT=0.03
+NO_ENTRY_MAX_AGE_SECONDS=300
+BINANCE_REST_BASE=https://fapi.binance.com
+BINANCE_WS_BASE=wss://fstream.binance.com/ws
 ```
 
 Do **not** commit `.env`.
@@ -206,17 +235,11 @@ uvicorn app.main:app --reload
 
 Open:
 
-- `http://localhost:8000/` — interactive research terminal
+- `http://localhost:8000/` — research terminal
 - `http://localhost:8000/health` — runtime health
-- `http://localhost:8000/api/state` — current state/activity
+- `http://localhost:8000/api/state` — current futures state/activity
 - `http://localhost:8000/api/analytics` — analytics payload
-- `http://localhost:8000/api/settings` — runtime settings metadata
-
-Analytics filters are available as query parameters, for example:
-
-```text
-/api/analytics?window_hours=168&source=gorillacryptox&min_score=60
-```
+- `http://localhost:8000/api/settings` — runtime settings
 
 ## Tests
 
@@ -224,46 +247,36 @@ Analytics filters are available as query parameters, for example:
 pytest -q
 ```
 
-The suite covers paper execution safeguards, asset-symbol normalization and hallucination guards, Threads payload normalization, anonymous CLI stale/pinned-post filtering, dynamic Binance pair discovery, stale-entry validation, outcome analytics, latency calculations, and runtime-settings persistence.
+Coverage includes futures LONG/SHORT execution, leverage/margin behavior, fees/slippage, asset normalization, AI hallucination grounding, Threads stale/pinned handling, dynamic USD-M futures discovery, entry-zone validation, outcome analytics, latency calculations, and runtime-setting persistence.
 
 ## Current safeguards
 
-- Paper mode only; no live execution adapter exists.
-- Binance integration is public/read-only market data.
-- Model output is schema validated before use.
-- AI-returned assets must be explicitly present in the source post before they can become signals.
-- AI never determines position size directly.
-- Deterministic minimum signal threshold.
-- Maximum per-trade and per-asset exposure limits.
+- Futures paper mode only; no live execution adapter exists.
+- Binance integration is public/read-only USD-M Futures market data.
+- AI-returned assets must be explicitly present in the source post.
+- AI never chooses position size or Raeved leverage.
+- Deterministic signal threshold.
+- Configurable margin-allocation and per-asset exposure limits.
 - Configurable simulated fees and slippage.
-- Spot-only simulated sells; no leverage or synthetic shorts.
-- Threads post IDs are deduplicated before analysis/trading.
-- One-hour default research window captures more potentially useful posts.
-- Explicit-entry signals are blocked when current market has moved too far from the stated entry zone.
-- Older posts with no explicit entry remain research-only instead of being blindly executed.
-- Unknown Binance pairs are verified before dynamic WebSocket monitoring.
-- Low-score signals are measured for research but cannot execute.
+- Explicit stale-entry validation.
+- Threads post-ID deduplication.
+- Unknown futures contracts are verified before dynamic streaming.
+- Low-score signals are measured but cannot execute.
 
 ## Known limitations / next research work
 
-- Entry extraction currently focuses on explicitly labelled `ENTRY` lines. More complex chart-only/image-only entries require future media analysis.
-- The fixed entry-distance percentage is a first guardrail; volatility/ATR-aware tolerances should be evaluated from collected evidence later.
-- The anonymous Threads crawler surface can change if Threads changes its public/server-rendered pages.
-- `threads-cli` only sees public content; private/login-walled content is unavailable.
-- Portfolio state is still in memory; restart-safe portfolio reconstruction is the next reliability milestone.
-- Daily-loss runtime enforcement and stronger drawdown gates are not implemented yet.
-- Current reaction windows are fixed to 30s/1m/5m/15m for experiment comparability.
-- Source reputation weighting and event-specific thresholds should be derived from collected evidence rather than hard-coded prematurely.
-- Historical replay/backtesting remains a future research milestone.
-
-## Docker
-
-The Dockerfile builds and includes `threads-cli` v0.1.1 in a separate Go build stage, so the runtime image does not need a Go toolchain.
+- Portfolio state is still in memory; restart-safe reconstruction is required.
+- Incomplete reaction windows are not resumed after restart.
+- Daily-loss enforcement and stronger drawdown gates are not implemented yet.
+- Funding payments are not modeled yet.
+- Liquidation price / maintenance-margin modeling is not implemented yet.
+- Source leverage, TP and SL values are not yet fully persisted as structured trade-plan metadata.
+- Image/chart signal extraction is not implemented.
+- Source reputation weighting should be derived from evidence rather than hard-coded prematurely.
+- Scraper/runtime ingestion telemetry should be expanded.
 
 ## Promotion path
 
-The intended progression remains:
+`futures paper -> futures shadow -> micro-live -> limited-live -> production`
 
-`paper -> shadow -> micro-live -> limited-live -> production`
-
-No live execution should be introduced until measurable profitability, drawdown, signal-quality, latency, source-quality and operational-reliability gates are defined and met.
+No live futures execution should be introduced until profitability, drawdown, latency, liquidation risk, signal quality, source quality, and operational-reliability gates are defined and met.
