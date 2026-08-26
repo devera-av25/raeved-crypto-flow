@@ -37,6 +37,14 @@ class BinanceFuturesPriceFeed:
     def get(self, symbol: str) -> MarketSnapshot | None:
         return self.latest.get(symbol.lower())
 
+    @staticmethod
+    def _is_fresh(snapshot: MarketSnapshot, max_age_seconds: float = 5.0) -> bool:
+        event_time = snapshot.event_time
+        if event_time.tzinfo is None:
+            event_time = event_time.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - event_time.astimezone(timezone.utc)).total_seconds()
+        return -2.0 <= age <= max_age_seconds
+
     def _start_listener(self, symbol: str) -> None:
         symbol = symbol.lower()
         task = self._tasks.get(symbol)
@@ -81,19 +89,20 @@ class BinanceFuturesPriceFeed:
         return snap
 
     async def ensure_price(self, symbol: str) -> MarketSnapshot | None:
-        """Resolve a USD-M contract and start streaming it when necessary."""
+        """Resolve a USD-M contract and guarantee a reasonably fresh baseline."""
 
         key = symbol.lower()
         current = self.get(key)
-        if current and key in self.symbols:
+        if current and key in self.symbols and self._is_fresh(current):
             return current
 
         snap = await self.refresh_price(symbol)
         if snap is None:
             return None
 
+        newly_discovered = key not in self.symbols
         self.symbols.add(key)
-        if self._running:
+        if self._running and (newly_discovered or key not in self._tasks or self._tasks[key].done()):
             self._start_listener(key)
         return snap
 
