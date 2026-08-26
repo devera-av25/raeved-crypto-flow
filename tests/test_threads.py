@@ -1,7 +1,9 @@
+from datetime import datetime, timezone
+
 import httpx
 import pytest
 
-from app.social import ThreadsOfficialProvider
+from app.social import ThreadsCliProvider, ThreadsOfficialProvider
 
 
 @pytest.mark.asyncio
@@ -56,3 +58,67 @@ async def test_threads_provider_without_token_returns_no_posts():
         assert await provider.fetch_recent('example') == []
     finally:
         await provider.close()
+
+
+def test_threads_cli_filters_stale_pinned_posts_and_sorts_newest_first():
+    provider = ThreadsCliProvider(
+        cli_path='th',
+        watchlist=['example'],
+        fetch_limit=5,
+        max_post_age_seconds=300,
+    )
+    now = datetime(2026, 8, 26, 10, 10, tzinfo=timezone.utc)
+    payload = [
+        {
+            'id': 'pinned-old',
+            'username': 'example',
+            'text': 'Pinned old post',
+            'timestamp': '2026-05-21T03:04:07Z',
+            'permalink': 'https://www.threads.com/@example/post/old',
+        },
+        {
+            'id': 'newer',
+            'username': 'example',
+            'text': '#BMT/USDT LONG',
+            'timestamp': '2026-08-26T10:09:59Z',
+            'permalink': 'https://www.threads.com/@example/post/newer',
+        },
+        {
+            'id': 'older',
+            'username': 'example',
+            'text': '#BTR/USDT LONG',
+            'timestamp': '2026-08-26T10:06:02Z',
+            'permalink': 'https://www.threads.com/@example/post/older',
+        },
+    ]
+
+    posts = provider._normalize_items(payload, 'example', now=now)
+
+    assert [post.id for post in posts] == ['newer', 'older']
+    assert posts[0].created_at.isoformat() == '2026-08-26T10:09:59+00:00'
+
+
+def test_threads_cli_can_disable_age_filter():
+    provider = ThreadsCliProvider(
+        cli_path='th',
+        watchlist=['example'],
+        max_post_age_seconds=0,
+    )
+    payload = [
+        {
+            'id': 'old',
+            'username': 'example',
+            'text': 'Old but valid public post',
+            'timestamp': '2026-05-21T03:04:07Z',
+            'permalink': 'https://www.threads.com/@example/post/old',
+        }
+    ]
+
+    posts = provider._normalize_items(
+        payload,
+        'example',
+        now=datetime(2026, 8, 26, 10, 10, tzinfo=timezone.utc),
+    )
+
+    assert len(posts) == 1
+    assert posts[0].id == 'old'
