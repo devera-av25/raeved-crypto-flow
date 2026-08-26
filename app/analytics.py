@@ -16,9 +16,10 @@ OUTCOME_WINDOWS = (
 class OutcomeTracker:
     """Measure what happens after every research signal, traded or not.
 
-    The tracker deliberately observes signals below the execution threshold too.
-    That allows the dashboard to calibrate score thresholds from evidence rather
-    than assuming that only currently-actionable signals are worth measuring.
+    Each scheduled horizon requests a fresh public USD-M mark price. This is
+    intentionally independent of WebSocket freshness: if a live stream stalls,
+    the research layer must not keep reusing the original baseline and report
+    misleading 0.00% returns.
     """
 
     def __init__(self, store: Store, market):
@@ -71,9 +72,9 @@ class OutcomeTracker:
             except asyncio.CancelledError:
                 raise
 
-            snapshot = self.market.get(signal.symbol.lower())
-            if snapshot is None:
-                snapshot = await self.market.ensure_price(signal.symbol)
+            # Explicit REST refresh guarantees a new public mark-price sample
+            # even if the background WebSocket is disconnected or stale.
+            snapshot = await self.market.refresh_price(signal.symbol)
             if snapshot is None or baseline_price <= 0:
                 continue
 
