@@ -163,12 +163,15 @@ async def process_post(post: SocialPost) -> None:
         if signal.side == 'NONE':
             continue
 
+        plan = signal.analysis.trade_plan
         entry_gate = validate_entry_gate(
             post.text,
             post.created_at,
             snap.price,
             max_entry_deviation_pct=float(runtime_values['entry_max_deviation_pct']),
             no_entry_max_age_seconds=int(runtime_values['no_entry_max_age_seconds']),
+            semantic_entry_low=plan.entry_low,
+            semantic_entry_high=plan.entry_high,
         )
         if not entry_gate.passed:
             zone = f'{entry_gate.entry_low:g}-{entry_gate.entry_high:g}' if entry_gate.has_explicit_entry else 'none'
