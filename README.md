@@ -9,19 +9,20 @@ This branch is deliberately **paper-only**. It consumes public market data and p
 ### Research pipeline
 
 1. Poll selected public Threads profiles through `tamnd/threads-cli` using Threads' anonymous public crawler surface.
-2. Ignore stale/pinned posts older than the configured freshness window and sort by post timestamp.
+2. Keep posts inside the configured research window (one hour by default), reject older pinned/stale posts, and sort by post timestamp.
 3. Deduplicate posts in SQLite by Threads post ID.
 4. Apply a cheap deterministic crypto/trading relevance pre-filter.
 5. Send candidate posts to DeepSeek V4 Flash in non-thinking JSON mode.
 6. Validate model output, verify that returned assets are actually mentioned in the post, and normalize labels such as `$BMT`, `BMT/USDT`, or `BMTUSDT` into one canonical symbol.
 7. Convert analysis into a deterministic signal score.
 8. Resolve every signal against Binance public market data, including signals below the execution threshold.
-9. Record the market price when the signal becomes actionable/observable, then measure direction-adjusted reactions at `+30s`, `+1m`, `+5m`, and `+15m`.
+9. Record the market price when the signal becomes observable, then measure direction-adjusted reactions at `+30s`, `+1m`, `+5m`, and `+15m`.
 10. Record social-detection latency, AI latency, and end-to-end price-ready latency.
 11. Only signals above the configured execution threshold may enter the paper executor.
-12. Simulate spot trades with position/exposure limits, fees, slippage, average cost basis, realized P&L, and no synthetic shorts.
-13. Persist posts, signals, trades, outcomes, equity snapshots, and runtime setting overrides in SQLite.
-14. Explore the experiment through the interactive research terminal at `/`.
+12. Before execution, apply a stale-entry guard: explicit entry/entry-zone posts must still be close to current market, while posts with no explicit entry must still be very fresh.
+13. Simulate spot trades with position/exposure limits, fees, slippage, average cost basis, realized P&L, and no synthetic shorts.
+14. Persist posts, signals, trades, outcomes, equity snapshots, and runtime setting overrides in SQLite.
+15. Explore the experiment through the interactive research terminal at `/`.
 
 ## Interactive research terminal
 
@@ -44,24 +45,69 @@ The terminal uses only local HTML/CSS/JavaScript and the app's own APIs; it does
 
 ## Runtime-configurable settings
 
-The following paper/research settings can be changed from the Settings tab while the service is running:
+The following paper/research settings can be changed while the service is running:
 
 - Threads watchlist
 - Threads polling interval
 - Threads fetch limit
-- Maximum accepted post age
+- Maximum accepted post age / research window
 - Minimum signal score
 - Maximum position percentage
 - Maximum per-asset exposure percentage
 - Simulated trading fee
 - Simulated slippage
 - Equity snapshot interval
+- Maximum distance from an explicit entry zone before execution is blocked
+- Maximum execution age for posts that do not provide an explicit entry
 
-Runtime changes are validated by Pydantic, persisted in SQLite, and restored after restart. `DELETE /api/settings` (also exposed as **Reset to .env defaults** in the UI) clears those overrides.
+Runtime changes are validated by Pydantic, persisted in SQLite, and restored after restart. `DELETE /api/settings` clears those overrides.
 
 Provider/model/database/start-cash settings remain restart-required because they construct long-lived services or portfolio state.
 
-`MAX_DAILY_LOSS_PCT` remains in configuration but is explicitly shown as **not yet enforced** in the UI rather than pretending that guard is active.
+`MAX_DAILY_LOSS_PCT` remains in configuration but is explicitly shown as **not yet enforced** rather than pretending that guard is active.
+
+## One-hour research window and stale-entry protection
+
+Raeved keeps public posts for up to one hour by default:
+
+```text
+THREADS_MAX_POST_AGE_SECONDS=3600
+```
+
+That wider window is for **research coverage**, not permission to blindly chase old entries.
+
+When a post includes an explicitly labelled entry or entry zone, Raeved parses only numbers attached to `ENTRY` lines and compares the current Binance price with that zone. The default tolerance is 3%:
+
+```text
+ENTRY_MAX_DEVIATION_PCT=0.03
+```
+
+Examples:
+
+```text
+ENTRY PRICE: 0.02480
+2nd ENTRY: 0.02410
+```
+
+becomes an entry zone of `0.02410–0.02480`.
+
+```text
+ENTRY Zone: 0.08700/0.08200
+```
+
+becomes `0.08200–0.08700`.
+
+If current market is inside the zone, entry distance is 0%. If it is outside the zone, Raeved measures the percentage distance to the nearest zone boundary. An actionable signal is paper-executed only when that distance is at or below the configured tolerance.
+
+Posts with no explicit entry are treated differently. They can still be researched for the full one-hour window, but paper execution is limited to a much shorter freshness window by default:
+
+```text
+NO_ENTRY_MAX_AGE_SECONDS=300
+```
+
+So a 40-minute-old `Buy MOVE now` post is still analyzed and measured, but is not paper-traded. A 40-minute-old post with a clearly stated entry zone may still trade only if current market remains close enough to that zone.
+
+This keeps signal coverage broad while separating **research freshness** from **execution freshness**.
 
 ## Threads ingestion
 
@@ -140,8 +186,10 @@ THREADS_CLI_PATH=/Users/your-user/go/bin/th
 THREADS_WATCHLIST=incomes_sharks,gorillacryptox,alexandrosnguyen.real
 THREADS_POLL_SECONDS=15
 THREADS_FETCH_LIMIT=10
-THREADS_MAX_POST_AGE_SECONDS=300
+THREADS_MAX_POST_AGE_SECONDS=3600
 MIN_SIGNAL_SCORE=75
+ENTRY_MAX_DEVIATION_PCT=0.03
+NO_ENTRY_MAX_AGE_SECONDS=300
 PAPER_FEE_RATE=0.001
 PAPER_SLIPPAGE_RATE=0.0005
 ANALYTICS_SNAPSHOT_SECONDS=15
@@ -176,7 +224,7 @@ Analytics filters are available as query parameters, for example:
 pytest -q
 ```
 
-The suite covers paper execution safeguards, asset-symbol normalization and hallucination guards, Threads payload normalization, anonymous CLI stale/pinned-post filtering, dynamic Binance pair discovery, outcome analytics, latency calculations, and runtime-settings persistence.
+The suite covers paper execution safeguards, asset-symbol normalization and hallucination guards, Threads payload normalization, anonymous CLI stale/pinned-post filtering, dynamic Binance pair discovery, stale-entry validation, outcome analytics, latency calculations, and runtime-settings persistence.
 
 ## Current safeguards
 
@@ -190,19 +238,23 @@ The suite covers paper execution safeguards, asset-symbol normalization and hall
 - Configurable simulated fees and slippage.
 - Spot-only simulated sells; no leverage or synthetic shorts.
 - Threads post IDs are deduplicated before analysis/trading.
-- Stale/pinned Threads posts are filtered by age before entering the live experiment.
+- One-hour default research window captures more potentially useful posts.
+- Explicit-entry signals are blocked when current market has moved too far from the stated entry zone.
+- Older posts with no explicit entry remain research-only instead of being blindly executed.
 - Unknown Binance pairs are verified before dynamic WebSocket monitoring.
 - Low-score signals are measured for research but cannot execute.
 
 ## Known limitations / next research work
 
+- Entry extraction currently focuses on explicitly labelled `ENTRY` lines. More complex chart-only/image-only entries require future media analysis.
+- The fixed entry-distance percentage is a first guardrail; volatility/ATR-aware tolerances should be evaluated from collected evidence later.
 - The anonymous Threads crawler surface can change if Threads changes its public/server-rendered pages.
 - `threads-cli` only sees public content; private/login-walled content is unavailable.
 - Portfolio state is still in memory; restart-safe portfolio reconstruction is the next reliability milestone.
 - Daily-loss runtime enforcement and stronger drawdown gates are not implemented yet.
 - Current reaction windows are fixed to 30s/1m/5m/15m for experiment comparability.
 - Source reputation weighting and event-specific thresholds should be derived from collected evidence rather than hard-coded prematurely.
-- Historical replay/backtesting and already-moved checks remain future research milestones.
+- Historical replay/backtesting remains a future research milestone.
 
 ## Docker
 
