@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from contextlib import asynccontextmanager
 
 import truststore
@@ -16,7 +17,7 @@ from .dashboard import dashboard_html
 from .market import BinancePublicPriceFeed
 from .models import SocialPost
 from .paper import PaperExecutor, SignalEngine
-from .social import ThreadsOfficialProvider
+from .social import ThreadsCliProvider, ThreadsOfficialProvider
 from .store import Store
 
 logging.basicConfig(level=logging.INFO)
@@ -27,23 +28,38 @@ market = BinancePublicPriceFeed(settings.binance_ws_base, settings.symbols)
 ai = DeepSeekAnalyzer(settings.deepseek_api_key, settings.deepseek_base_url, settings.deepseek_model)
 signals = SignalEngine(settings.min_signal_score)
 paper = PaperExecutor(settings.starting_cash_usdt, settings.max_position_pct, settings.max_asset_exposure_pct)
-social = ThreadsOfficialProvider(
-    access_token=settings.threads_access_token,
-    watchlist=settings.watchlist,
-    api_base=settings.threads_api_base,
-    poll_seconds=settings.threads_poll_seconds,
-)
+
+if settings.threads_provider.strip().lower() == 'official':
+    social = ThreadsOfficialProvider(
+        access_token=settings.threads_access_token,
+        watchlist=settings.watchlist,
+        api_base=settings.threads_api_base,
+        poll_seconds=settings.threads_poll_seconds,
+    )
+else:
+    social = ThreadsCliProvider(
+        cli_path=settings.threads_cli_path,
+        watchlist=settings.watchlist,
+        poll_seconds=settings.threads_poll_seconds,
+        fetch_limit=settings.threads_fetch_limit,
+        max_post_age_seconds=settings.threads_max_post_age_seconds,
+    )
 
 CRYPTO_TERMS = {
     'btc', 'bitcoin', 'eth', 'ethereum', 'sol', 'solana', 'bnb', 'xrp', 'doge', 'dogecoin', 'crypto',
     'token', 'blockchain', 'etf', 'stablecoin', 'binance', 'coinbase', 'exchange', 'wallet', 'airdrop',
-    'listing', 'delisting', 'hack', 'exploit',
+    'listing', 'delisting', 'hack', 'exploit', 'usdt', 'spot', 'futures', 'long', 'short', 'buy', 'sell',
+    'entry', 'target', 'targets', 'take-profit', 'profit', 'stop', 'loss', 'bullish', 'bearish', 'dca',
 }
+TICKER_PATTERN = re.compile(r'(?<!\w)[$#]([A-Za-z][A-Za-z0-9]{1,9})(?=\b|/)', re.IGNORECASE)
+PAIR_PATTERN = re.compile(r'\b[A-Za-z][A-Za-z0-9]{1,9}\s*/\s*USDT\b', re.IGNORECASE)
 
 
 def is_candidate(post: SocialPost) -> bool:
     words = {w.strip('.,!?()[]{}:#$').lower() for w in post.text.split()}
-    return bool(words & CRYPTO_TERMS)
+    if words & CRYPTO_TERMS:
+        return True
+    return bool(TICKER_PATTERN.search(post.text) or PAIR_PATTERN.search(post.text))
 
 
 async def process_post(post: SocialPost) -> None:
@@ -94,7 +110,7 @@ async def health() -> dict:
         'status': 'ok',
         'mode': 'paper-only',
         'deepseek_configured': bool(settings.deepseek_api_key),
-        'threads_provider': 'meta-official-api',
+        'threads_provider': social.name,
         'threads_configured': social.configured,
         'threads_last_error': social.last_error,
         'market_provider': 'binance-public-websocket',
@@ -110,6 +126,7 @@ async def state() -> dict:
     return {
         'mode': 'paper-only',
         'social_source': 'threads',
+        'social_provider': social.name,
         'watchlist': settings.watchlist,
         'prices': prices,
         'portfolio': {
