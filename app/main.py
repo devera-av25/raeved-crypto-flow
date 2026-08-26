@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
@@ -58,15 +57,6 @@ else:
 
 outcomes = OutcomeTracker(store, market)
 
-CRYPTO_TERMS = {
-    'btc', 'bitcoin', 'eth', 'ethereum', 'sol', 'solana', 'bnb', 'xrp', 'doge', 'dogecoin', 'crypto',
-    'token', 'blockchain', 'stablecoin', 'binance', 'exchange', 'wallet', 'airdrop', 'listing', 'delisting',
-    'hack', 'exploit', 'usdt', 'futures', 'perp', 'perpetual', 'long', 'short', 'buy', 'sell', 'entry',
-    'target', 'targets', 'take-profit', 'profit', 'stop', 'loss', 'bullish', 'bearish', 'leverage',
-}
-TICKER_PATTERN = re.compile(r'(?<!\w)[$#]([A-Za-z][A-Za-z0-9]{1,9})(?=\b|/)', re.IGNORECASE)
-PAIR_PATTERN = re.compile(r'\b[A-Za-z][A-Za-z0-9]{1,9}\s*/\s*USDT\b', re.IGNORECASE)
-
 
 def _normalize_watchlist(values: list[str]) -> list[str]:
     result = []
@@ -122,19 +112,15 @@ def _apply_runtime_settings(values: dict) -> None:
         social.max_post_age_seconds = max(0, int(runtime_values['threads_max_post_age_seconds']))
 
 
-def is_candidate(post: SocialPost) -> bool:
-    words = {w.strip('.,!?()[]{}:#$').lower() for w in post.text.split()}
-    if words & CRYPTO_TERMS:
-        return True
-    return bool(TICKER_PATTERN.search(post.text) or PAIR_PATTERN.search(post.text))
-
-
 async def process_post(post: SocialPost) -> None:
     if not await store.save_post_if_new(post):
         return
-    if not is_candidate(post):
-        return
 
+    # Semantic relevance is intentionally decided by the LLM, not by keyword or
+    # regex gates. We only poll explicitly configured sources and SQLite dedupe
+    # ensures each fresh post reaches DeepSeek once. Deterministic code remains
+    # authoritative for grounding extracted facts, market existence, entry
+    # distance, scoring, risk limits and paper execution.
     ai_started_at = datetime.now(timezone.utc)
     try:
         analysis = await ai.analyze(post)
@@ -143,7 +129,19 @@ async def process_post(post: SocialPost) -> None:
         return
     ai_completed_at = datetime.now(timezone.utc)
 
-    for signal in signals.build(post.id, post.username, analysis):
+    built_signals = signals.build(post.id, post.username, analysis)
+    if not built_signals:
+        log.info(
+            'LLM classified post %s from @%s as non-actionable research content: relevant=%s assets=%s direction=%s',
+            post.id,
+            post.username,
+            analysis.relevant,
+            analysis.assets,
+            analysis.direction,
+        )
+        return
+
+    for signal in built_signals:
         signal_id = await store.save_signal(signal)
         snap = await market.ensure_price(signal.symbol)
         price_ready_at = datetime.now(timezone.utc) if snap else None
