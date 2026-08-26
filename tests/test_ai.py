@@ -64,3 +64,11 @@ def test_major_full_name_alias_is_grounded():
     grounded = ground_analysis_assets(analysis, _post('Bitcoin is holding above support.'))
 
     assert grounded.assets == ['BTC']
+
+
+def test_model_full_name_is_canonicalized_to_ticker():
+    analysis = AIAnalysis(relevant=True, assets=['BITCOIN'], direction='bullish')
+
+    grounded = ground_analysis_assets(analysis, _post('#BITCOIN BULL RUN BEGINS.'))
+
+    assert grounded.assets == ['BTC']
