@@ -14,6 +14,12 @@ class Settings(BaseSettings):
     deepseek_base_url: str = 'https://api.deepseek.com'
     deepseek_model: str = 'deepseek-v4-flash'
 
+    # threads-cli is the default MVP provider because it can read public
+    # profiles anonymously. The official Meta provider remains available.
+    threads_provider: str = 'cli'
+    threads_cli_path: str = 'th'
+    threads_fetch_limit: int = 10
+    threads_max_post_age_seconds: int = 300
     threads_access_token: str = ''
     threads_api_base: str = 'https://graph.threads.net'
     threads_watchlist: str = ''
