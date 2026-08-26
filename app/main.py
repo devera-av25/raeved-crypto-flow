@@ -25,9 +25,9 @@ log = logging.getLogger(__name__)
 settings = get_settings()
 store = Store(settings.database_path)
 market = BinanceFuturesPriceFeed(
-    settings.binance_ws_base,
+    settings.binance_futures_ws_base,
     settings.symbols,
-    rest_base=settings.binance_rest_base,
+    rest_base=settings.binance_futures_rest_base,
 )
 ai = DeepSeekAnalyzer(settings.deepseek_api_key, settings.deepseek_base_url, settings.deepseek_model)
 signals = SignalEngine(settings.min_signal_score)
@@ -60,9 +60,9 @@ outcomes = OutcomeTracker(store, market)
 
 CRYPTO_TERMS = {
     'btc', 'bitcoin', 'eth', 'ethereum', 'sol', 'solana', 'bnb', 'xrp', 'doge', 'dogecoin', 'crypto',
-    'token', 'blockchain', 'etf', 'stablecoin', 'binance', 'exchange', 'wallet', 'airdrop', 'listing',
-    'delisting', 'hack', 'exploit', 'usdt', 'futures', 'perp', 'perpetual', 'long', 'short', 'buy', 'sell',
-    'entry', 'target', 'targets', 'take-profit', 'profit', 'stop', 'loss', 'bullish', 'bearish', 'leverage',
+    'token', 'blockchain', 'stablecoin', 'binance', 'exchange', 'wallet', 'airdrop', 'listing', 'delisting',
+    'hack', 'exploit', 'usdt', 'futures', 'perp', 'perpetual', 'long', 'short', 'buy', 'sell', 'entry',
+    'target', 'targets', 'take-profit', 'profit', 'stop', 'loss', 'bullish', 'bearish', 'leverage',
 }
 TICKER_PATTERN = re.compile(r'(?<!\w)[$#]([A-Za-z][A-Za-z0-9]{1,9})(?=\b|/)', re.IGNORECASE)
 PAIR_PATTERN = re.compile(r'\b[A-Za-z][A-Za-z0-9]{1,9}\s*/\s*USDT\b', re.IGNORECASE)
@@ -145,9 +145,6 @@ async def process_post(post: SocialPost) -> None:
 
     for signal in signals.build(post.id, post.username, analysis):
         signal_id = await store.save_signal(signal)
-
-        # Every signal is researched against Binance USD-M Futures mark price,
-        # even when it is below the paper-execution threshold.
         snap = await market.ensure_price(signal.symbol)
         price_ready_at = datetime.now(timezone.utc) if snap else None
         await outcomes.register(
@@ -174,16 +171,8 @@ async def process_post(post: SocialPost) -> None:
             no_entry_max_age_seconds=int(runtime_values['no_entry_max_age_seconds']),
         )
         if not entry_gate.passed:
-            zone = (
-                f'{entry_gate.entry_low:g}-{entry_gate.entry_high:g}'
-                if entry_gate.has_explicit_entry
-                else 'none'
-            )
-            distance = (
-                f'{entry_gate.distance_pct:.2f}%'
-                if entry_gate.distance_pct is not None
-                else 'n/a'
-            )
+            zone = f'{entry_gate.entry_low:g}-{entry_gate.entry_high:g}' if entry_gate.has_explicit_entry else 'none'
+            distance = f'{entry_gate.distance_pct:.2f}%' if entry_gate.distance_pct is not None else 'n/a'
             log.info(
                 'FUTURES PAPER SKIP %s %s score=%s entry_gate=%s age=%.1fs entry=%s distance=%s mark=%s',
                 signal.side,
@@ -234,14 +223,13 @@ def _portfolio_payload() -> dict:
         notional = abs(quantity * current_price)
         margin = notional / leverage
         unrealized = quantity * (current_price - avg_entry)
+        roe = (unrealized / margin) * 100 if margin > 0 else None
         positions.append({
             'symbol': symbol,
             'side': 'LONG' if quantity > 0 else 'SHORT',
             'quantity': abs(quantity),
             'signed_quantity': quantity,
             'current_price': current_price,
-            # Compatibility keys retained for the current dashboard while its
-            # labels are migrated from spot terminology.
             'avg_cost': avg_entry,
             'avg_entry': avg_entry,
             'market_value_usdt': notional,
@@ -249,8 +237,8 @@ def _portfolio_payload() -> dict:
             'margin_usdt': margin,
             'leverage': leverage,
             'unrealized_pnl_usdt': unrealized,
-            'unrealized_pnl_pct': (unrealized / margin) * 100 if margin > 0 else None,
-            'roe_pct': (unrealized / margin) * 100 if margin > 0 else None,
+            'unrealized_pnl_pct': roe,
+            'roe_pct': roe,
             'weight_pct': (margin / equity) * 100 if equity > 0 else 0,
         })
 
@@ -373,8 +361,8 @@ async def get_runtime_settings_endpoint() -> dict:
             'starting_cash_usdt': settings.starting_cash_usdt,
             'market_type': 'binance-usdm-futures-only',
             'market_symbols': settings.symbols,
-            'binance_rest_base': settings.binance_rest_base,
-            'binance_ws_base': settings.binance_ws_base,
+            'binance_futures_rest_base': settings.binance_futures_rest_base,
+            'binance_futures_ws_base': settings.binance_futures_ws_base,
         },
         'not_yet_enforced': {
             'max_daily_loss_pct': settings.max_daily_loss_pct,
