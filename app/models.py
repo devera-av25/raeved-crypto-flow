@@ -94,6 +94,10 @@ class PaperTrade(BaseModel):
 class RuntimeSettingsUpdate(BaseModel):
     """Settings that are safe to update while the paper-only app is running."""
 
+    # Semantic interpretation floor. Missing Entry/TP/SL should not by itself
+    # drive this score down because Raeved can build a deterministic fallback plan.
+    min_source_score: float | None = Field(default=None, ge=0, le=100)
+    # Backwards-compatible name for the dynamic viability threshold.
     min_signal_score: float | None = Field(default=None, ge=0, le=100)
     max_position_pct: float | None = Field(default=None, gt=0, le=0.50)
     max_asset_exposure_pct: float | None = Field(default=None, gt=0, le=1.0)
