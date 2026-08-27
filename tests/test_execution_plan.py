@@ -184,3 +184,45 @@ def test_open_lot_scales_out_at_targets_then_stop_closes_remainder():
     assert stopped[0].trigger_type == 'SL'
     assert 'BTCUSDT' not in paper.portfolio.positions
     assert 'BTCUSDT' not in paper.portfolio.open_lots
+
+
+def test_long_and_short_same_symbol_keep_independent_tp_sl_lifecycles():
+    engine = SignalEngine(min_score=0)
+    long_signal = engine.build(
+        'aria-long',
+        'long_source',
+        AIAnalysis(relevant=True, assets=['ARIA'], direction='bullish', confidence=1, impact=1, urgency=1, risk=0),
+    )[0]
+    short_signal = engine.build(
+        'aria-short',
+        'short_source',
+        AIAnalysis(relevant=True, assets=['ARIA'], direction='bearish', confidence=1, impact=1, urgency=1, risk=0),
+    )[0]
+    paper = FuturesPaperExecutor(
+        starting_cash=10_000,
+        max_position_pct=.20,
+        max_asset_exposure_pct=.80,
+        fee_rate=0,
+        slippage_rate=0,
+    )
+
+    long_plan = build_execution_plan(_derived('LONG'), side='LONG', fill_price=100, minimum_rr=1)
+    short_plan = build_execution_plan(_derived('SHORT'), side='SHORT', fill_price=100, minimum_rr=1)
+    long_trade = paper.simulate(long_signal, 100, {'ARIAUSDT': 100}, execution_plan=long_plan)
+    short_trade = paper.simulate(short_signal, 100, {'ARIAUSDT': 100}, execution_plan=short_plan)
+
+    assert long_trade is not None and short_trade is not None
+    assert len(paper.portfolio.open_lots['ARIAUSDT']) == 2
+    assert {lot['side'] for lot in paper.portfolio.open_lots['ARIAUSDT']} == {'LONG', 'SHORT'}
+
+    exits = paper.manage_exit_triggers({'ARIAUSDT': 102.1})
+    by_trade = {event.parent_trade_id: event for event in exits}
+    assert by_trade[long_trade.id].trigger_type == 'TP'
+    assert by_trade[long_trade.id].trigger_index == 1
+    assert by_trade[short_trade.id].trigger_type == 'SL'
+
+    remaining = paper.portfolio.open_lots['ARIAUSDT']
+    assert len(remaining) == 1
+    assert remaining[0]['trade_id'] == long_trade.id
+    assert remaining[0]['side'] == 'LONG'
+    assert remaining[0]['targets_hit'] == 1
