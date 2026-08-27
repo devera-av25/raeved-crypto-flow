@@ -15,7 +15,7 @@ def _bar(open_time: datetime, open_price: float, high: float, low: float, close:
     }
 
 
-def test_market_analysis_can_be_tradeable_with_derived_plan_and_market_confirmation():
+def test_directional_call_can_be_tradeable_with_derived_plan_and_market_confirmation():
     now = datetime(2026, 8, 27, 12, 20, tzinfo=timezone.utc)
     baseline_at = now - timedelta(minutes=2)
     bars = [
@@ -38,7 +38,7 @@ def test_market_analysis_can_be_tradeable_with_derived_plan_and_market_confirmat
         source_score=51.5,
         source_score_floor=50,
         viability_threshold=75,
-        event_type='market_analysis',
+        event_type='directional_call',
         side='LONG',
         current_price=100.4,
         post_created_at=now - timedelta(minutes=10),
@@ -56,9 +56,49 @@ def test_market_analysis_can_be_tradeable_with_derived_plan_and_market_confirmat
     assert assessment.source_gate_ok is True
     assert assessment.viability_score >= 75
     assert assessment.execution_ok is True
-    # The compatibility delta is descriptive only: V itself comes from the
-    # effective plan + market state, not from adding a bonus to source quality.
     assert round(assessment.market_adjustment, 6) == round(assessment.viability_score - 51.5, 6)
+
+
+def test_market_analysis_is_research_only_even_when_price_moves_directionally():
+    now = datetime(2026, 8, 27, 12, 20, tzinfo=timezone.utc)
+    baseline_at = now - timedelta(minutes=2)
+    bars = [
+        _bar(now - timedelta(minutes=5), 99.6, 100.0, 99.4, 99.8),
+        _bar(now - timedelta(minutes=1), 100.0, 100.3, 99.9, 100.2),
+    ]
+    plan = derive_raeved_plan(
+        side='LONG',
+        baseline_price=100,
+        baseline_at=baseline_at,
+        bars=bars,
+        entry_low=None,
+        entry_high=None,
+        entry_kind='none',
+        targets=[],
+        stop_loss=None,
+    )
+
+    assessment = evaluate_dynamic_signal(
+        source_score=90,
+        source_score_floor=50,
+        viability_threshold=75,
+        event_type='market_analysis',
+        side='LONG',
+        current_price=100.8,
+        post_created_at=now - timedelta(minutes=5),
+        plan_start_at=baseline_at,
+        source_time_price=99.5,
+        source_entry_kind='none',
+        raeved_plan=plan,
+        bars=bars,
+        max_chase_pct=3,
+        no_entry_max_age_seconds=300,
+        now=now,
+    )
+
+    assert assessment.viability.status == 'research_only'
+    assert assessment.execution_ok is False
+    assert assessment.viability_score == 20
 
 
 def test_high_source_quality_does_not_override_bad_market_viability():
