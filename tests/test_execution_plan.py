@@ -34,11 +34,12 @@ def test_fully_derived_plan_reanchors_tp_and_sl_to_actual_fill():
     assert plan.stop_loss == 99
     assert plan.targets == [103, 105, 107]
     assert plan.stop_origin == 'derived_reanchored_to_fill'
-    assert plan.targets_origin == 'derived_reanchored_to_fill'
+    assert plan.targets_origin == 'adaptive_reanchored_to_fill'
     assert plan.first_target_rr == 1
+    assert plan.weighted_target_rr == 2
 
 
-def test_source_tp_and_sl_remain_absolute_when_fill_improves():
+def test_source_tp_and_sl_remain_absolute_for_legacy_source_plan():
     reference = derive_raeved_plan(
         side='LONG',
         baseline_price=75_000,
@@ -58,6 +59,7 @@ def test_source_tp_and_sl_remain_absolute_when_fill_improves():
     assert plan.stop_origin == 'source'
     assert plan.targets_origin == 'source'
     assert round(plan.first_target_rr, 4) == round(3500 / 1500, 4)
+    assert plan.weighted_target_rr == plan.first_target_rr
 
 
 def test_source_stop_plus_missing_targets_derives_targets_from_actual_fill_risk():
@@ -77,10 +79,11 @@ def test_source_stop_plus_missing_targets_derives_targets_from_actual_fill_risk(
     assert plan is not None and plan.valid is True
     assert plan.stop_loss == 73_000
     assert plan.targets == [76_000, 77_500, 79_000]
-    assert plan.targets_origin == 'derived_reanchored_to_fill'
+    assert plan.targets_origin == 'adaptive_reanchored_to_fill'
+    assert plan.weighted_target_rr == 2
 
 
-def test_worse_fill_blocks_source_plan_when_first_tp_rr_is_too_low():
+def test_worse_fill_blocks_single_target_source_plan_when_rr_is_too_low():
     reference = derive_raeved_plan(
         side='LONG',
         baseline_price=75_000,
@@ -96,7 +99,27 @@ def test_worse_fill_blocks_source_plan_when_first_tp_rr_is_too_low():
 
     assert plan is not None
     assert plan.valid is False
+    assert plan.weighted_target_rr < 1
+
+
+def test_multi_target_plan_can_pass_weighted_rr_even_when_tp1_is_below_one_r():
+    reference = derive_raeved_plan(
+        side='SHORT',
+        baseline_price=19.475,
+        baseline_at=datetime(2026, 8, 27, tzinfo=timezone.utc),
+        bars=[],
+        entry_low=19.45,
+        entry_high=19.50,
+        entry_kind='entry_zone',
+        targets=[19.30, 19.22, 19.10],
+        stop_loss=19.68,
+    )
+    plan = build_execution_plan(reference, side='SHORT', fill_price=19.46, minimum_rr=1)
+
+    assert plan is not None
     assert plan.first_target_rr < 1
+    assert plan.weighted_target_rr > 1
+    assert plan.valid is True
 
 
 def test_fill_at_or_beyond_first_source_target_is_invalid():
