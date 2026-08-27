@@ -315,9 +315,10 @@ def _portfolio_payload() -> dict:
 async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
     """Attach live, side-aware viability to the newest dashboard signals.
 
-    History is fetched once per symbol (and briefly cached by the market layer),
-    then reused for every recent signal in that symbol. This keeps the dashboard
-    useful without turning a five-second refresh into dozens of Binance calls.
+    History and a fresh current mark are resolved once per symbol (and the kline
+    history is briefly cached by the market layer), then reused for every recent
+    signal in that symbol. A stalled WebSocket therefore cannot silently make a
+    dashboard viability decision from an old current price.
     """
 
     rows = list(data.get('recent_outcomes') or [])
@@ -339,10 +340,12 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
         starts[symbol] = wanted if previous is None else min(previous, wanted)
 
     histories: dict[str, tuple[list[dict], bool]] = {}
+    snapshots = {}
     semaphore = asyncio.Semaphore(6)
 
     async def fetch_history(symbol: str, start: datetime) -> None:
         async with semaphore:
+            snapshots[symbol] = await market.ensure_price(symbol)
             histories[symbol] = await market.mark_price_klines(symbol, start, now)
 
     await asyncio.gather(*(fetch_history(symbol, start) for symbol, start in starts.items()))
@@ -350,7 +353,7 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
     for row in selected:
         symbol = str(row.get('symbol') or '').upper()
         post_time = _parse_datetime(row.get('post_created_at') or row.get('created_at'))
-        snapshot = market.get(symbol)
+        snapshot = snapshots.get(symbol) or market.get(symbol)
         if not symbol or not post_time or not snapshot:
             continue
         bars, truncated = histories.get(symbol, ([], False))
