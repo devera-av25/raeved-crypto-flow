@@ -1,4 +1,5 @@
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import Any
 
 from .derived_plan import RaevedDerivedPlan
@@ -38,6 +39,16 @@ class DynamicSignalAssessment:
         return payload
 
 
+def _utc(value) -> datetime:
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _momentum_strength_bonus(result: SignalViability) -> float:
     weighted = 0.0
     weight = 0.0
@@ -53,8 +64,8 @@ def _momentum_strength_bonus(result: SignalViability) -> float:
     if not weight:
         return 0.0
     directional_pct = weighted / weight
-    # A +0.50% weighted move contributes +5 points; cap the confirmation
-    # component so a pump cannot make an otherwise poor signal score 100.
+    # +0.50% weighted directional momentum contributes +5 points. Cap the
+    # confirmation component so a pump cannot turn any low-quality post into 100.
     return min(15.0, max(0.0, directional_pct) * 10.0)
 
 
@@ -79,6 +90,7 @@ def _dynamic_score(source_score: float, result: SignalViability, max_chase_pct: 
         excess = max(0.0, directional - max(0.0, float(max_chase_pct)))
         score = max(5.0, base - 30.0 - excess * 5.0)
         return score, score - base
+
     if status == 'entry_zone':
         adjustment = 15.0 + strength
     elif status == 'entry_zone_weak':
@@ -111,6 +123,7 @@ def evaluate_dynamic_signal(
     current_price: float | None,
     post_created_at,
     source_time_price: float | None,
+    source_entry_kind: str,
     raeved_plan: RaevedDerivedPlan | None,
     bars: list[dict] | None,
     max_chase_pct: float,
@@ -122,25 +135,27 @@ def evaluate_dynamic_signal(
 
     ``source_score`` remains immutable. Market movement creates a separate
     dynamic viability score by adding/subtracting evidence from that baseline.
-    Directional calls and market analysis are allowed to become candidates when
-    Binance confirms them; lifecycle updates can never become new entries.
+    Missing plan levels come from ``raeved_plan``; directional calls and market
+    analysis can become candidates if Binance confirms them. Lifecycle updates
+    can never become new entries.
     """
 
     event_type = str(event_type or 'other')
-    normalized_event = (
-        'new_trade_setup'
-        if event_type in CANDIDATE_EVENT_TYPES
-        else event_type
-    )
-
+    normalized_event = 'new_trade_setup' if event_type in CANDIDATE_EVENT_TYPES else event_type
     plan = raeved_plan
+    now_dt = _utc(now or datetime.now(timezone.utc))
+    post_dt = _utc(post_created_at)
+
     result = evaluate_signal_viability(
         side=side,
         event_type=normalized_event,
         current_price=current_price,
-        post_created_at=post_created_at,
+        post_created_at=post_dt,
         entry_low=plan.entry_low if plan else None,
         entry_high=plan.entry_high if plan else None,
+        # The effective Raeved plan is deliberately fixed at detection. We keep
+        # market-now freshness as a separate semantic rule below so viability is
+        # never recalculated from a backdated source-time fill.
         entry_kind='explicit_entry' if plan else 'none',
         source_time_price=source_time_price,
         targets=plan.targets if plan else [],
@@ -148,7 +163,7 @@ def evaluate_dynamic_signal(
         bars=bars,
         max_chase_pct=max_chase_pct,
         no_entry_max_age_seconds=no_entry_max_age_seconds,
-        now=now,
+        now=now_dt,
         history_truncated=history_truncated,
     )
 
@@ -168,6 +183,21 @@ def evaluate_dynamic_signal(
             ),
         )
         return DynamicSignalAssessment(float(source_score), adjustment, result, plan)
+
+    if source_entry_kind == 'market_now':
+        age_seconds = max(0.0, (now_dt - post_dt).total_seconds())
+        if age_seconds > max(0, int(no_entry_max_age_seconds)):
+            score = min(15.0, float(source_score))
+            adjustment = score - float(source_score)
+            result = replace(
+                result,
+                status='stale_market_call',
+                label='STALE · MARKET-NOW CALL',
+                execution_ok=False,
+                viability_score=round(score, 2),
+                reason='The source explicitly said market/now, but that immediate-entry instruction has expired.',
+            )
+            return DynamicSignalAssessment(float(source_score), adjustment, result, plan)
 
     score, adjustment = _dynamic_score(source_score, result, max_chase_pct)
     state_allows = result.execution_ok
