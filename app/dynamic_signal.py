@@ -16,12 +16,24 @@ CANDIDATE_EVENT_TYPES = {
 
 @dataclass(frozen=True)
 class DynamicSignalAssessment:
-    """Fixed source score plus deterministic market-confirmation adjustment."""
+    """Fixed semantic source score plus independent deterministic market viability.
+
+    The two scores deliberately answer different questions:
+    - source_score: did Raeved clearly understand a directional source call?
+    - viability_score: is the effective trade plan still attractive *now* based
+      on Binance movement?
+
+    ``market_adjustment`` is retained only as a backwards-compatible display
+    delta (V - source score). It is NOT used to calculate V or execution.
+    """
 
     source_score: float
     market_adjustment: float
     viability: SignalViability
     raeved_plan: RaevedDerivedPlan | None
+    source_score_floor: float
+    viability_threshold: float
+    source_gate_ok: bool
 
     @property
     def execution_ok(self) -> bool:
@@ -34,7 +46,11 @@ class DynamicSignalAssessment:
     def model_dump(self) -> dict[str, Any]:
         payload = self.viability.model_dump()
         payload['source_score'] = round(float(self.source_score), 2)
+        payload['source_score_floor'] = round(float(self.source_score_floor), 2)
+        payload['source_gate_ok'] = bool(self.source_gate_ok)
+        payload['viability_threshold'] = round(float(self.viability_threshold), 2)
         payload['market_adjustment'] = round(float(self.market_adjustment), 2)
+        payload['market_delta_vs_source'] = round(float(self.market_adjustment), 2)
         payload['raeved_plan'] = self.raeved_plan.model_dump() if self.raeved_plan else None
         return payload
 
@@ -49,73 +65,56 @@ def _utc(value) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def _momentum_strength_bonus(result: SignalViability) -> float:
-    weighted = 0.0
-    weight = 0.0
-    for value, w in (
-        (result.momentum_1m_pct, 1.0),
-        (result.momentum_5m_pct, 2.0),
-        (result.momentum_15m_pct, 2.5),
-    ):
-        if value is None:
-            continue
-        weighted += float(value) * w
-        weight += w
-    if not weight:
-        return 0.0
-    directional_pct = weighted / weight
-    return min(15.0, max(0.0, directional_pct) * 10.0)
+def _assessment(
+    *,
+    source_score: float,
+    source_score_floor: float,
+    viability_threshold: float,
+    result: SignalViability,
+    plan: RaevedDerivedPlan | None,
+) -> DynamicSignalAssessment:
+    source_score = max(0.0, min(100.0, float(source_score)))
+    source_score_floor = max(0.0, min(100.0, float(source_score_floor)))
+    viability_threshold = max(0.0, min(100.0, float(viability_threshold)))
+    market_score = max(0.0, min(100.0, float(result.viability_score)))
+    source_gate_ok = source_score >= source_score_floor
 
-
-def _dynamic_score(source_score: float, result: SignalViability, max_chase_pct: float) -> tuple[float, float]:
-    base = max(0.0, min(100.0, float(source_score)))
-    status = result.status
-    strength = _momentum_strength_bonus(result)
-    directional = float(result.directional_move_pct or 0.0)
-
-    if status in {'invalidated', 'update_only'}:
-        return 0.0, -base
-    if status == 'targets_complete':
-        score = min(8.0, base)
-        return score, score - base
-    if status == 'target_hit':
-        score = max(10.0, min(45.0, base - 25.0))
-        return score, score - base
-    if status == 'stale_market_call':
-        score = min(15.0, base)
-        return score, score - base
-    if status == 'too_late':
-        excess = max(0.0, directional - max(0.0, float(max_chase_pct)))
-        score = max(5.0, base - 30.0 - excess * 5.0)
-        return score, score - base
-
-    if status == 'entry_zone':
-        adjustment = 15.0 + strength
-    elif status == 'entry_zone_weak':
-        adjustment = -20.0
-    elif status == 'moving_as_expected':
-        adjustment = 15.0 + strength
-    elif status == 'better_price_recovering':
-        adjustment = 20.0 + strength - abs(min(0.0, directional)) * 2.0
-    elif status == 'better_price_watch':
-        adjustment = 5.0 - abs(min(0.0, directional))
-    elif status == 'against_signal':
-        adjustment = -25.0 - abs(min(0.0, directional)) * 2.0
-    elif status == 'fresh_market_call':
-        adjustment = 15.0 + strength
-    elif status == 'no_entry_reference':
-        adjustment = -20.0
-    else:
-        adjustment = strength if result.momentum_state == 'supportive' else 0.0
-
-    score = max(0.0, min(100.0, base + adjustment))
-    return score, score - base
+    # Market viability stays independent from source quality. Execution requires
+    # both a minimally trustworthy semantic interpretation and sufficiently good
+    # current market conditions.
+    execution_ok = bool(
+        result.execution_ok
+        and source_gate_ok
+        and market_score >= viability_threshold
+    )
+    gate_text = 'PASS' if source_gate_ok else 'BLOCK'
+    result = replace(
+        result,
+        execution_ok=execution_ok,
+        viability_score=round(market_score, 2),
+        reason=(
+            f'{result.reason} Source quality {source_score:.2f} '
+            f'({gate_text}, floor {source_score_floor:.2f}); '
+            f'independent market viability V{market_score:.2f} '
+            f'(threshold {viability_threshold:.2f}).'
+        ),
+    )
+    return DynamicSignalAssessment(
+        source_score=source_score,
+        market_adjustment=market_score - source_score,
+        viability=result,
+        raeved_plan=plan,
+        source_score_floor=source_score_floor,
+        viability_threshold=viability_threshold,
+        source_gate_ok=source_gate_ok,
+    )
 
 
 def evaluate_dynamic_signal(
     *,
     source_score: float,
-    execution_threshold: float,
+    source_score_floor: float,
+    viability_threshold: float,
     event_type: str,
     side: str,
     current_price: float | None,
@@ -130,13 +129,12 @@ def evaluate_dynamic_signal(
     now=None,
     history_truncated: bool = False,
 ) -> DynamicSignalAssessment:
-    """Re-score one fixed LLM interpretation from Binance market movement only.
+    """Re-evaluate one fixed LLM interpretation using Binance only.
 
-    The immutable source score is the baseline. Missing entry/TP/SL values are
-    supplied by ``raeved_plan``. When any of those values are Raeved-derived,
-    path-based TP/SL checks begin at detection/plan creation, never before the
-    generated levels existed. Fully source-authored plans keep source-post path
-    semantics.
+    Source quality is frozen when DeepSeek interprets the post. Raeved fills any
+    missing Entry/TP/SL once at detection, producing an effective plan. From then
+    on V is calculated entirely from that effective plan and Binance movement;
+    source-plan completeness is informational and never an additive V penalty.
     """
 
     event_type = str(event_type or 'other')
@@ -175,46 +173,44 @@ def evaluate_dynamic_signal(
     )
 
     if event_type in LIFECYCLE_TYPES or event_type not in CANDIDATE_EVENT_TYPES:
-        score = 0.0 if event_type in LIFECYCLE_TYPES else min(float(source_score), 20.0)
-        adjustment = score - float(source_score)
         result = replace(
             result,
             status='update_only' if event_type in LIFECYCLE_TYPES else 'research_only',
             label='UPDATE ONLY' if event_type in LIFECYCLE_TYPES else 'RESEARCH ONLY',
             execution_ok=False,
-            viability_score=round(max(0.0, score), 2),
+            viability_score=0.0 if event_type in LIFECYCLE_TYPES else 20.0,
             reason=(
                 f'{event_type.replace("_", " ")} is lifecycle context, not a new entry.'
                 if event_type in LIFECYCLE_TYPES
                 else f'{event_type.replace("_", " ")} is not a directional candidate class.'
             ),
         )
-        return DynamicSignalAssessment(float(source_score), adjustment, result, plan)
+        return _assessment(
+            source_score=source_score,
+            source_score_floor=source_score_floor,
+            viability_threshold=viability_threshold,
+            result=result,
+            plan=plan,
+        )
 
+    # "NOW" belongs to source semantics. Even though Raeved has a complete
+    # derived plan, an old immediate-entry instruction must not be revived later.
     if source_entry_kind == 'market_now':
         age_seconds = max(0.0, (now_dt - post_dt).total_seconds())
         if age_seconds > max(0, int(no_entry_max_age_seconds)):
-            score = min(15.0, float(source_score))
-            adjustment = score - float(source_score)
             result = replace(
                 result,
                 status='stale_market_call',
                 label='STALE · MARKET-NOW CALL',
                 execution_ok=False,
-                viability_score=round(score, 2),
+                viability_score=10.0,
                 reason='The source explicitly said market/now, but that immediate-entry instruction has expired.',
             )
-            return DynamicSignalAssessment(float(source_score), adjustment, result, plan)
 
-    score, adjustment = _dynamic_score(source_score, result, max_chase_pct)
-    execution_ok = result.execution_ok and score >= max(0.0, float(execution_threshold))
-    result = replace(
-        result,
-        execution_ok=execution_ok,
-        viability_score=round(score, 2),
-        reason=(
-            f'{result.reason} Source score {float(source_score):.2f}; '
-            f'market adjustment {adjustment:+.2f}; dynamic viability {score:.2f}.'
-        ),
+    return _assessment(
+        source_score=source_score,
+        source_score_floor=source_score_floor,
+        viability_threshold=viability_threshold,
+        result=result,
+        plan=plan,
     )
-    return DynamicSignalAssessment(float(source_score), adjustment, result, plan)
