@@ -69,6 +69,11 @@ class Store:
                     market_supported INTEGER NOT NULL DEFAULT 0,
                     baseline_price REAL,
                     baseline_at TEXT,
+                    source_time_price REAL,
+                    source_time_price_at TEXT,
+                    source_time_price_method TEXT,
+                    source_to_detection_return_pct REAL,
+                    source_to_detection_directional_return_pct REAL,
                     post_created_at TEXT NOT NULL,
                     detected_at TEXT NOT NULL,
                     ai_started_at TEXT NOT NULL,
@@ -108,6 +113,24 @@ class Store:
                 CREATE INDEX IF NOT EXISTS idx_outcomes_baseline_at ON signal_outcomes(baseline_at);
                 CREATE INDEX IF NOT EXISTS idx_equity_timestamp ON equity_snapshots(timestamp);
             ''')
+
+            # Lightweight forward migration for users keeping an existing
+            # futures research DB. CREATE TABLE IF NOT EXISTS does not add new
+            # columns to an already-created SQLite table.
+            columns = {
+                row[1]
+                for row in await (await db.execute('PRAGMA table_info(signal_outcomes)')).fetchall()
+            }
+            migrations = {
+                'source_time_price': 'REAL',
+                'source_time_price_at': 'TEXT',
+                'source_time_price_method': 'TEXT',
+                'source_to_detection_return_pct': 'REAL',
+                'source_to_detection_directional_return_pct': 'REAL',
+            }
+            for name, ddl in migrations.items():
+                if name not in columns:
+                    await db.execute(f'ALTER TABLE signal_outcomes ADD COLUMN {name} {ddl}')
             await db.commit()
 
     async def save_post_if_new(self, post: SocialPost) -> bool:
@@ -168,15 +191,23 @@ class Store:
         baseline_at: datetime | None,
         price_ready_at: datetime | None,
         market_supported: bool,
+        source_time_price: float | None = None,
+        source_time_price_at: datetime | None = None,
+        source_time_price_method: str | None = None,
+        source_to_detection_return_pct: float | None = None,
+        source_to_detection_directional_return_pct: float | None = None,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
         async with aiosqlite.connect(self.path) as db:
             await db.execute(
                 '''INSERT OR REPLACE INTO signal_outcomes (
                        signal_id, post_id, username, symbol, direction, side, score,
-                       market_supported, baseline_price, baseline_at, post_created_at,
-                       detected_at, ai_started_at, ai_completed_at, price_ready_at, updated_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                       market_supported, baseline_price, baseline_at,
+                       source_time_price, source_time_price_at, source_time_price_method,
+                       source_to_detection_return_pct, source_to_detection_directional_return_pct,
+                       post_created_at, detected_at, ai_started_at, ai_completed_at,
+                       price_ready_at, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
                 (
                     signal_id,
                     signal.post_id,
@@ -188,6 +219,11 @@ class Store:
                     int(market_supported),
                     baseline_price,
                     baseline_at.isoformat() if baseline_at else None,
+                    source_time_price,
+                    source_time_price_at.isoformat() if source_time_price_at else None,
+                    source_time_price_method,
+                    source_to_detection_return_pct,
+                    source_to_detection_directional_return_pct,
                     post.created_at.isoformat(),
                     post.detected_at.isoformat(),
                     ai_started_at.isoformat(),
@@ -318,6 +354,11 @@ class Store:
                         o.market_supported,
                         o.baseline_price,
                         o.baseline_at,
+                        o.source_time_price,
+                        o.source_time_price_at,
+                        o.source_time_price_method,
+                        o.source_to_detection_return_pct,
+                        o.source_to_detection_directional_return_pct,
                         o.post_created_at,
                         o.detected_at,
                         o.ai_started_at,
@@ -461,6 +502,13 @@ class Store:
             direction = row.get('direction') or analysis.get('direction') or 'neutral'
             call_side = 'LONG' if direction == 'bullish' else 'SHORT' if direction == 'bearish' else 'NONE'
             trade_count = trade_keys[(row['post_id'], row['symbol'])]
+            post_created = _parse_dt(row.get('post_created_at') or row.get('post_created_at_db'))
+            detected = _parse_dt(row.get('detected_at') or row.get('detected_at_db'))
+            detection_delay_s = (
+                round((detected - post_created).total_seconds(), 3)
+                if post_created and detected
+                else None
+            )
             recent_outcomes.append({
                 'signal_id': row['signal_id'],
                 'post_id': row['post_id'],
@@ -477,6 +525,15 @@ class Store:
                 'direction': direction,
                 'market_supported': bool(row.get('market_supported')),
                 'baseline_price': row.get('baseline_price'),
+                'baseline_at': row.get('baseline_at'),
+                'source_time_price': row.get('source_time_price'),
+                'source_time_price_at': row.get('source_time_price_at'),
+                'source_time_price_method': row.get('source_time_price_method'),
+                'source_to_detection_return_pct': row.get('source_to_detection_return_pct'),
+                'source_to_detection_directional_return_pct': row.get('source_to_detection_directional_return_pct'),
+                'post_created_at': row.get('post_created_at') or row.get('post_created_at_db'),
+                'detected_at': row.get('detected_at') or row.get('detected_at_db'),
+                'detection_delay_s': detection_delay_s,
                 'entry_low': trade_plan.get('entry_low'),
                 'entry_high': trade_plan.get('entry_high'),
                 'entry_kind': trade_plan.get('entry_kind') or 'none',
