@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import truststore
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse
 
 truststore.inject_into_ssl()
 
@@ -18,6 +19,7 @@ from .paper import FuturesPaperExecutor, SignalEngine
 from .social import ThreadsCliProvider, ThreadsOfficialProvider
 from .store import Store
 from .viability import evaluate_signal_viability
+from .viability_ui import viability_ui_injection
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
@@ -133,7 +135,7 @@ async def _viability_for_signal(signal, post: SocialPost, current_price: float):
     now = datetime.now(timezone.utc)
     history_start = min(
         _parse_datetime(post.created_at) or now,
-        now - timedelta(minutes=15),
+        now - timedelta(minutes=16),
     )
     bars, history_truncated = await market.mark_price_klines(
         signal.symbol,
@@ -329,7 +331,7 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
         post_time = _parse_datetime(row.get('post_created_at') or row.get('created_at'))
         if not post_time:
             continue
-        wanted = min(post_time, now - timedelta(minutes=15))
+        wanted = min(post_time, now - timedelta(minutes=16))
         symbol = str(row.get('symbol') or '').upper()
         if not symbol:
             continue
@@ -520,4 +522,7 @@ async def reset_runtime_settings_endpoint() -> dict:
 
 @app.get('/')
 async def dashboard():
-    return dashboard_html()
+    response = dashboard_html()
+    html = response.body.decode('utf-8')
+    html = html.replace('</body>', viability_ui_injection() + '</body>')
+    return HTMLResponse(html)
