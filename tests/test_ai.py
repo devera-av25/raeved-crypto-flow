@@ -99,6 +99,40 @@ def test_side_price_shorthand_trade_plan_is_kept_when_grounded():
     assert grounded.trade_plan.stop_loss == 59500
 
 
+def test_multiline_ladder_entries_are_preserved_and_normalized_to_envelope():
+    post = _post('''#QTIUM/USDT LONG
+Entry Price:
+1) 0.835400
+2) 0.810000
+TP1: 0.840197
+TP2: 0.857649
+SL: 0.782769''')
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['QTIUM'],
+        event_type='new_trade_setup',
+        direction='bullish',
+        trade_plan=TradePlanExtraction(
+            entries=[0.8354, 0.81],
+            entry_low=0.81,
+            entry_high=0.8354,
+            entry_kind='entry_ladder',
+            targets=[0.840197, 0.857649],
+            stop_loss=0.782769,
+        ),
+    )
+
+    analysis = ground_analysis_assets(analysis, post)
+    grounded = ground_trade_plan(analysis, post)
+
+    assert grounded.trade_plan.entries == [0.8354, 0.81]
+    assert grounded.trade_plan.entry_low == 0.81
+    assert grounded.trade_plan.entry_high == 0.8354
+    assert grounded.trade_plan.entry_kind == 'entry_ladder'
+    assert grounded.trade_plan.targets == [0.840197, 0.857649]
+    assert grounded.trade_plan.stop_loss == 0.782769
+
+
 def test_market_now_trade_plan_is_kept_without_inventing_numeric_entry():
     post = _post('LONG BTC NOW!')
     analysis = AIAnalysis(
