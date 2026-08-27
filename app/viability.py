@@ -183,12 +183,15 @@ def evaluate_signal_viability(
     stop_loss: float | None,
     bars: list[dict] | None,
     max_chase_pct: float,
-    no_entry_max_age_seconds: int,
     now: datetime | None = None,
     history_truncated: bool = False,
     target_hits_gate_entry: bool = True,
 ) -> SignalViability:
-    """Evaluate whether an already-published futures signal is useful *now*.
+    """Evaluate whether an admitted futures signal is useful *now*.
+
+    Post age remains visible for research, but it is not an execution veto here.
+    ``THREADS_MAX_POST_AGE_SECONDS`` owns freshness before/while a candidate is
+    admitted. Once admitted, viability is decided from market/path/risk state.
 
     Source-authored TP hits gate lateness. Raeved-derived 1R/2R/3R targets stay
     visible as research/risk references but are advisory for entry eligibility.
@@ -333,24 +336,18 @@ def evaluate_signal_viability(
         label = f'LATE · TP{tp_hit_count} HIT'
         score = max(10.0, 45.0 - (tp_hit_count - 1) * 10.0)
         reason = 'At least one source-authored take-profit target was already reached; a new entry would not reproduce the original opportunity.'
-    elif entry_kind == 'market_now' and age_seconds > max(0, int(no_entry_max_age_seconds)):
-        status = 'stale_market_call'
-        label = 'STALE · MARKET-NOW CALL'
-        score = 10.0
-        reason = 'The source instructed entry at market/now, but Raeved discovered the post outside the allowed freshness window.'
     elif entry_reference is None:
-        fresh = age_seconds <= max(0, int(no_entry_max_age_seconds))
-        if fresh and entry_kind == 'market_now':
+        if entry_kind == 'market_now':
             status = 'fresh_market_call'
-            label = 'FRESH MARKET CALL'
+            label = 'MARKET CALL · CANDIDATE'
             execution_ok = momentum != 'opposing'
             score = 75.0 if execution_ok else 45.0
-            reason = 'The source called for immediate market entry and the post is still fresh.'
+            reason = 'The market-now post was admitted by the Threads age gate; current market state decides viability.'
         else:
             status = 'no_entry_reference'
             label = 'NO ENTRY REFERENCE'
             score = 25.0
-            reason = 'No grounded source entry is available for a reliable current-entry comparison.'
+            reason = 'No grounded entry reference is available for a reliable current-entry comparison.'
     elif directional_move is not None and directional_move > max_chase_pct:
         status = 'too_late'
         label = 'TOO LATE · EXTENDED'
