@@ -9,15 +9,17 @@ from .models import AIAnalysis, PaperTrade, Signal
 class PaperPortfolio:
     """Simple USD-M futures paper account using one-way signed positions.
 
-    ``cash_usdt`` is the virtual wallet balance. Positive position quantity is
-    LONG and negative quantity is SHORT. Margin is reserved conceptually rather
-    than subtracted from wallet balance; equity = wallet + unrealized P&L.
+    ``open_lots`` preserves the signal fills that currently contribute to each
+    aggregated one-way position. The position itself remains one Binance-style
+    LONG/SHORT quantity, but the dashboard can explain why N executions may map
+    to fewer open positions and which source signals make up the average entry.
     """
 
     cash_usdt: float
     leverage: float = 1.0
     positions: dict[str, float] = field(default_factory=dict)
     avg_costs: dict[str, float] = field(default_factory=dict)
+    open_lots: dict[str, list[dict]] = field(default_factory=dict)
     realized_pnl_usdt: float = 0.0
 
     def unrealized_pnl(self, prices: dict[str, float]) -> float:
@@ -46,6 +48,37 @@ class PaperPortfolio:
     def net_notional(self, prices: dict[str, float]) -> float:
         return sum(qty * prices.get(symbol, 0.0) for symbol, qty in self.positions.items())
 
+    def add_open_lot(self, signal: Signal, quantity: float, fill_price: float) -> None:
+        self.open_lots.setdefault(signal.symbol, []).append({
+            'post_id': signal.post_id,
+            'username': signal.username,
+            'side': signal.side,
+            'quantity': float(quantity),
+            'fill_price': float(fill_price),
+            'source_score': float(signal.score),
+        })
+
+    def reduce_open_lots(self, symbol: str, quantity: float) -> None:
+        """Reduce current contributing lots FIFO when an opposite fill closes risk."""
+
+        remaining = max(0.0, float(quantity))
+        lots = list(self.open_lots.get(symbol, []))
+        kept: list[dict] = []
+        for lot in lots:
+            lot = dict(lot)
+            lot_qty = max(0.0, float(lot.get('quantity') or 0.0))
+            if remaining > 0 and lot_qty > 0:
+                reduction = min(lot_qty, remaining)
+                lot_qty -= reduction
+                remaining -= reduction
+            if lot_qty > 1e-12:
+                lot['quantity'] = lot_qty
+                kept.append(lot)
+        if kept:
+            self.open_lots[symbol] = kept
+        else:
+            self.open_lots.pop(symbol, None)
+
 
 def _asset_to_symbol(asset: str) -> str | None:
     """Normalize model asset labels such as `$BMT`, `BMT/USDT` or `BMTUSDT`."""
@@ -62,12 +95,7 @@ def _asset_to_symbol(asset: str) -> str | None:
 
 
 class SignalEngine:
-    """Score how confidently Raeved understood the source's directional intent.
-
-    This fixed source score is intentionally separate from plan completeness and
-    from live market viability. Entry/TP/SL may all be absent without forcing a
-    low score when asset, direction and trade intent are nevertheless clear.
-    """
+    """Score how confidently Raeved understood the source's directional intent."""
 
     def __init__(self, min_score: float):
         self.min_score = min_score
@@ -76,10 +104,6 @@ class SignalEngine:
         if not analysis.relevant or not analysis.assets:
             return []
 
-        # Confidence and directional/actionability interpretation dominate the
-        # immutable source score. Risk here means semantic ambiguity, not missing
-        # plan fields; those are represented separately by plan completeness and
-        # filled deterministically by Raeved when needed.
         score = 100 * (
             0.45 * analysis.confidence
             + 0.30 * analysis.impact
@@ -170,7 +194,6 @@ class FuturesPaperExecutor:
                 return None
             requested_notional = order_margin * leverage
         else:
-            # Opposite signals reduce/close the existing one-way position first.
             requested_notional = min(equity * self.max_position_pct * leverage, current_notional)
             if requested_notional <= 0:
                 return None
@@ -195,12 +218,15 @@ class FuturesPaperExecutor:
             previous_cost = previous_abs * avg_entry
             self.portfolio.positions[signal.symbol] = new_qty
             self.portfolio.avg_costs[signal.symbol] = (previous_cost + quantity * fill_price) / new_abs
+            self.portfolio.add_open_lot(signal, quantity, fill_price)
         else:
             direction = 1.0 if current_qty > 0 else -1.0
             realized = quantity * (fill_price - avg_entry) * direction
+            self.portfolio.reduce_open_lots(signal.symbol, quantity)
             if abs(new_qty) <= 1e-12:
                 self.portfolio.positions.pop(signal.symbol, None)
                 self.portfolio.avg_costs.pop(signal.symbol, None)
+                self.portfolio.open_lots.pop(signal.symbol, None)
             else:
                 self.portfolio.positions[signal.symbol] = new_qty
                 self.portfolio.avg_costs[signal.symbol] = avg_entry
