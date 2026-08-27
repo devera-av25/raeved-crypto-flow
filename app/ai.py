@@ -87,10 +87,10 @@ CANONICAL_ASSET_NAMES = {
     'SOLANA': 'SOL',
     'DOGECOIN': 'DOGE',
 }
-# Capture one human-formatted numeric token and normalize it below. This supports
-# decimal dots, decimal commas and common thousands separators without weakening
-# the later semantic checks that decide whether a number is entry/TP/SL.
-NUMBER_PATTERN = re.compile(r'(?<![A-Za-z0-9])\$?(\d[\d.,]*)(?![A-Za-z0-9])')
+# Capture one human-formatted numeric token and normalize it below. The token
+# must end in a digit so sentence punctuation is never mistaken for a decimal
+# separator (for example "TP 0,0525.").
+NUMBER_PATTERN = re.compile(r'(?<![A-Za-z0-9])\$?(\d(?:[\d.,]*\d)?)(?![A-Za-z0-9])')
 LEVERAGE_PATTERN = re.compile(r'(?<![\d.,])(\d+(?:[.,]\d+)?)\s*[xX]\b')
 ENTRY_WORDS = re.compile(r'\b(?:entry|buy\s*zone|sell\s*zone|long\s*zone|short\s*zone)\b', re.IGNORECASE)
 IMMEDIATE_ENTRY_WORDS = re.compile(r'\b(?:now|right\s+now|at\s+market|market\s+now)\b', re.IGNORECASE)
