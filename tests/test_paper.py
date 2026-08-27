@@ -10,6 +10,28 @@ def test_low_score_does_not_trade():
     assert signals[0].side == 'NONE'
 
 
+def test_clear_call_can_score_high_without_entry_tp_or_sl():
+    engine = SignalEngine(min_score=50)
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['ARIA'],
+        event_type='directional_call',
+        direction='bullish',
+        confidence=.95,
+        impact=.85,
+        urgency=.75,
+        risk=.1,
+    )
+
+    signal = engine.build('p-no-plan', 'source', analysis)[0]
+
+    assert signal.analysis.trade_plan.entry_low is None
+    assert signal.analysis.trade_plan.targets == []
+    assert signal.analysis.trade_plan.stop_loss is None
+    assert signal.score >= 80
+    assert signal.side == 'LONG'
+
+
 def test_high_quality_bullish_signal_opens_long():
     engine = SignalEngine(min_score=70)
     analysis = AIAnalysis(relevant=True, assets=['BTC'], direction='bullish', confidence=.95, impact=.9, urgency=.9, risk=.1)
