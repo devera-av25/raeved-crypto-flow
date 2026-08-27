@@ -339,6 +339,11 @@ def evaluate_signal_viability(
         label = f'LATE · TP{tp_hit_count} HIT'
         score = max(10.0, 45.0 - (tp_hit_count - 1) * 10.0)
         reason = 'At least one source take-profit target was already reached; a new entry would not reproduce the original opportunity.'
+    elif entry_kind == 'market_now' and age_seconds > max(0, int(no_entry_max_age_seconds)):
+        status = 'stale_market_call'
+        label = 'STALE · MARKET-NOW CALL'
+        score = 10.0
+        reason = 'The source instructed entry at market/now, but Raeved discovered the post outside the allowed freshness window.'
     elif entry_reference is None:
         fresh = age_seconds <= max(0, int(no_entry_max_age_seconds))
         if fresh and entry_kind == 'market_now':
