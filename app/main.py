@@ -13,12 +13,14 @@ from .ai import DeepSeekAnalyzer
 from .analytics import OutcomeTracker
 from .config import get_settings
 from .dashboard import dashboard_html
+from .derived_plan import derive_raeved_plan
+from .dynamic_signal import CANDIDATE_EVENT_TYPES, evaluate_dynamic_signal
 from .market import BinanceFuturesPriceFeed
 from .models import RuntimeSettingsUpdate, SocialPost
 from .paper import FuturesPaperExecutor, SignalEngine
 from .social import ThreadsCliProvider, ThreadsOfficialProvider
 from .store import Store
-from .viability import evaluate_signal_viability
+from .viability import LIFECYCLE_TYPES
 from .viability_ui import viability_ui_injection
 
 logging.basicConfig(level=logging.INFO)
@@ -58,6 +60,9 @@ else:
     )
 
 outcomes = OutcomeTracker(store, market)
+# In-memory candidates are intentionally cheap and deterministic: DeepSeek is
+# called once per post; this registry only re-evaluates Binance market movement.
+active_candidates: dict[int, dict] = {}
 
 
 def _normalize_watchlist(values: list[str]) -> list[str]:
@@ -99,6 +104,8 @@ def _apply_runtime_settings(values: dict) -> None:
         values['threads_watchlist'] = _normalize_watchlist(values['threads_watchlist'])
 
     runtime_values.update(values)
+    # min_signal_score is now the dynamic execution threshold. The stored source
+    # score remains fixed; market movement may promote/demote current viability.
     signals.min_score = float(runtime_values['min_signal_score'])
     paper.max_position_pct = float(runtime_values['max_position_pct'])
     paper.max_asset_exposure_pct = float(runtime_values['max_asset_exposure_pct'])
@@ -129,38 +136,55 @@ def _parse_datetime(value) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-async def _viability_for_signal(signal, post: SocialPost, current_price: float):
-    """Use Binance path/momentum to decide if this setup is still enterable."""
+def _call_side(direction: str) -> str:
+    return 'LONG' if direction == 'bullish' else 'SHORT' if direction == 'bearish' else 'NONE'
 
+
+def _cancel_source_candidates(username: str, symbol: str) -> None:
+    for signal_id, candidate in list(active_candidates.items()):
+        signal = candidate.get('signal')
+        if signal and signal.username == username and signal.symbol == symbol:
+            active_candidates.pop(signal_id, None)
+
+
+async def _assess_candidate(candidate: dict, current_snapshot=None):
+    signal = candidate['signal']
+    post = candidate['post']
+    side = candidate['call_side']
     now = datetime.now(timezone.utc)
+    snapshot = current_snapshot or await market.ensure_price(signal.symbol)
+    if not snapshot:
+        return None
+
+    baseline_at = candidate['baseline_at']
     history_start = min(
         _parse_datetime(post.created_at) or now,
+        baseline_at - timedelta(minutes=20),
         now - timedelta(minutes=16),
     )
-    bars, history_truncated = await market.mark_price_klines(
-        signal.symbol,
-        history_start,
-        now,
+    bars, history_truncated = await market.mark_price_klines(signal.symbol, history_start, now)
+    source_plan = signal.analysis.trade_plan
+    raeved_plan = derive_raeved_plan(
+        side=side,
+        baseline_price=candidate['baseline_price'],
+        baseline_at=baseline_at,
+        bars=bars,
+        entry_low=source_plan.entry_low,
+        entry_high=source_plan.entry_high,
+        entry_kind=source_plan.entry_kind,
+        targets=source_plan.targets,
+        stop_loss=source_plan.stop_loss,
     )
-
-    plan = signal.analysis.trade_plan
-    source_time_price = None
-    if plan.entry_kind == 'market_now':
-        source_snapshot, _ = await market.historical_price(signal.symbol, post.created_at)
-        if source_snapshot:
-            source_time_price = source_snapshot.price
-
-    return evaluate_signal_viability(
-        side=signal.side,
+    return evaluate_dynamic_signal(
+        source_score=signal.score,
+        execution_threshold=float(runtime_values['min_signal_score']),
         event_type=signal.analysis.event_type,
-        current_price=current_price,
+        side=side,
+        current_price=snapshot.price,
         post_created_at=post.created_at,
-        entry_low=plan.entry_low,
-        entry_high=plan.entry_high,
-        entry_kind=plan.entry_kind,
-        source_time_price=source_time_price,
-        targets=plan.targets,
-        stop_loss=plan.stop_loss,
+        source_time_price=candidate.get('source_time_price'),
+        source_entry_kind=source_plan.entry_kind,
+        raeved_plan=raeved_plan,
         bars=bars,
         max_chase_pct=float(runtime_values['entry_max_deviation_pct']) * 100.0,
         no_entry_max_age_seconds=int(runtime_values['no_entry_max_age_seconds']),
@@ -169,15 +193,65 @@ async def _viability_for_signal(signal, post: SocialPost, current_price: float):
     )
 
 
+async def _evaluate_candidate(signal_id: int) -> None:
+    candidate = active_candidates.get(signal_id)
+    if not candidate or candidate.get('executed'):
+        return
+
+    post = candidate['post']
+    now = datetime.now(timezone.utc)
+    post_time = _parse_datetime(post.created_at) or now
+    max_age = max(60, int(runtime_values['threads_max_post_age_seconds']))
+    if (now - post_time).total_seconds() > max_age:
+        active_candidates.pop(signal_id, None)
+        return
+
+    signal = candidate['signal']
+    snapshot = await market.ensure_price(signal.symbol)
+    if not snapshot:
+        return
+    assessment = await _assess_candidate(candidate, snapshot)
+    if assessment is None:
+        return
+    candidate['last_assessment'] = assessment
+
+    viability = assessment.viability
+    terminal = {'invalidated', 'targets_complete', 'stale_market_call', 'update_only'}
+    if viability.status in terminal:
+        active_candidates.pop(signal_id, None)
+        return
+
+    if not assessment.execution_ok:
+        return
+
+    execution_signal = signal.model_copy(update={'side': candidate['call_side']})
+    prices = {k.upper(): v.price for k, v in market.latest.items()}
+    trade = paper.simulate(execution_signal, snapshot.price, prices)
+    if not trade:
+        return
+
+    await store.save_trade(trade)
+    candidate['executed'] = True
+    active_candidates.pop(signal_id, None)
+    log.info(
+        'FUTURES PAPER %s %s source_score=%s market_adjustment=%+.2f viability=%s V=%s leverage=%sx fill=%s',
+        candidate['call_side'],
+        signal.symbol,
+        signal.score,
+        assessment.market_adjustment,
+        viability.status,
+        viability.viability_score,
+        paper.leverage,
+        trade.fill_price,
+    )
+
+
 async def process_post(post: SocialPost) -> None:
     if not await store.save_post_if_new(post):
         return
 
-    # Semantic relevance is intentionally decided by the LLM, not by keyword or
-    # regex gates. We only poll explicitly configured sources and SQLite dedupe
-    # ensures each fresh post reaches DeepSeek once. Deterministic code remains
-    # authoritative for grounding extracted facts, Binance market truth, signal
-    # viability, risk limits and paper execution.
+    # DeepSeek is called once to interpret the source. From this point onward,
+    # market-driven score changes are deterministic and use Binance only.
     ai_started_at = datetime.now(timezone.utc)
     try:
         analysis = await ai.analyze(post)
@@ -215,38 +289,57 @@ async def process_post(post: SocialPost) -> None:
         if not snap:
             log.info('No Binance USD-M futures contract for %s; research signal stored only', signal.symbol)
             continue
-        if signal.side == 'NONE':
+
+        if analysis.event_type in LIFECYCLE_TYPES:
+            _cancel_source_candidates(signal.username, signal.symbol)
             continue
 
-        viability = await _viability_for_signal(signal, post, snap.price)
-        if not viability.execution_ok:
-            log.info(
-                'FUTURES PAPER SKIP %s %s score=%s viability=%s viability_score=%s move=%s momentum=%s reason=%s',
-                signal.side,
-                signal.symbol,
-                signal.score,
-                viability.status,
-                viability.viability_score,
-                viability.directional_move_pct,
-                viability.momentum_state,
-                viability.reason,
-            )
+        call_side = _call_side(analysis.direction)
+        if call_side == 'NONE' or analysis.event_type not in CANDIDATE_EVENT_TYPES:
             continue
 
-        prices = {k.upper(): v.price for k, v in market.latest.items()}
-        trade = paper.simulate(signal, snap.price, prices)
-        if trade:
-            await store.save_trade(trade)
-            log.info(
-                'FUTURES PAPER %s %s score=%s viability=%s viability_score=%s leverage=%sx fill=%s',
-                signal.side,
-                signal.symbol,
-                signal.score,
-                viability.status,
-                viability.viability_score,
-                paper.leverage,
-                trade.fill_price,
-            )
+        source_time_price = None
+        try:
+            source_snapshot, _ = await market.historical_price(signal.symbol, post.created_at)
+            if source_snapshot:
+                source_time_price = source_snapshot.price
+        except Exception:
+            log.debug('Source-time candidate price unavailable for %s', signal.symbol, exc_info=True)
+
+        # Every clear directional candidate is monitored, even when the immutable
+        # source score is below the execution threshold. Binance movement can
+        # later promote its separate dynamic viability score above the threshold.
+        active_candidates[signal_id] = {
+            'signal': signal,
+            'post': post,
+            'call_side': call_side,
+            'baseline_price': snap.price,
+            'baseline_at': price_ready_at or datetime.now(timezone.utc),
+            'source_time_price': source_time_price,
+            'executed': False,
+        }
+        await _evaluate_candidate(signal_id)
+
+
+async def _candidate_loop() -> None:
+    """Continuously re-score active signals from Binance; never calls DeepSeek."""
+
+    semaphore = asyncio.Semaphore(6)
+    while True:
+        ids = list(active_candidates)
+
+        async def run_one(signal_id: int) -> None:
+            async with semaphore:
+                try:
+                    await _evaluate_candidate(signal_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception('Active candidate evaluation failed for signal %s', signal_id)
+
+        if ids:
+            await asyncio.gather(*(run_one(signal_id) for signal_id in ids))
+        await asyncio.sleep(5)
 
 
 async def _record_equity_loop() -> None:
@@ -313,13 +406,7 @@ def _portfolio_payload() -> dict:
 
 
 async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
-    """Attach live, side-aware viability to the newest dashboard signals.
-
-    History and a fresh current mark are resolved once per symbol (and the kline
-    history is briefly cached by the market layer), then reused for every recent
-    signal in that symbol. A stalled WebSocket therefore cannot silently make a
-    dashboard viability decision from an old current price.
-    """
+    """Attach fresh market-derived viability and a stable Raeved fallback plan."""
 
     rows = list(data.get('recent_outcomes') or [])
     if not rows:
@@ -330,9 +417,10 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
     starts: dict[str, datetime] = {}
     for row in selected:
         post_time = _parse_datetime(row.get('post_created_at') or row.get('created_at'))
+        baseline_at = _parse_datetime(row.get('baseline_at')) or now
         if not post_time:
             continue
-        wanted = min(post_time, now - timedelta(minutes=16))
+        wanted = min(post_time, baseline_at - timedelta(minutes=20), now - timedelta(minutes=16))
         symbol = str(row.get('symbol') or '').upper()
         if not symbol:
             continue
@@ -353,23 +441,37 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
     for row in selected:
         symbol = str(row.get('symbol') or '').upper()
         post_time = _parse_datetime(row.get('post_created_at') or row.get('created_at'))
+        baseline_at = _parse_datetime(row.get('baseline_at')) or now
+        baseline_price = row.get('baseline_price')
         snapshot = snapshots.get(symbol) or market.get(symbol)
-        if not symbol or not post_time or not snapshot:
+        if not symbol or not post_time or not snapshot or not baseline_price:
             continue
+
         bars, truncated = histories.get(symbol, ([], False))
         event_type = row.get('event_type') or str(row.get('reason') or 'other').split(':', 1)[0]
         call_side = str(row.get('call_side') or '').upper()
-        viability = evaluate_signal_viability(
+        source_entry_kind = row.get('entry_kind') or 'none'
+        raeved_plan = derive_raeved_plan(
             side=call_side,
-            event_type=event_type,
-            current_price=snapshot.price,
-            post_created_at=post_time,
+            baseline_price=float(baseline_price),
+            baseline_at=baseline_at,
+            bars=bars,
             entry_low=row.get('entry_low'),
             entry_high=row.get('entry_high'),
-            entry_kind=row.get('entry_kind') or 'none',
-            source_time_price=row.get('source_time_price'),
+            entry_kind=source_entry_kind,
             targets=row.get('targets') or [],
             stop_loss=row.get('stop_loss'),
+        )
+        assessment = evaluate_dynamic_signal(
+            source_score=float(row.get('score') or 0),
+            execution_threshold=float(runtime_values['min_signal_score']),
+            event_type=event_type,
+            side=call_side,
+            current_price=snapshot.price,
+            post_created_at=post_time,
+            source_time_price=row.get('source_time_price'),
+            source_entry_kind=source_entry_kind,
+            raeved_plan=raeved_plan,
             bars=bars,
             max_chase_pct=float(runtime_values['entry_max_deviation_pct']) * 100.0,
             no_entry_max_age_seconds=int(runtime_values['no_entry_max_age_seconds']),
@@ -378,9 +480,17 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
         )
         row['current_price'] = snapshot.price
         row['current_price_at'] = snapshot.event_time.isoformat()
-        row['viability'] = viability.model_dump()
+        row['viability'] = assessment.model_dump()
+        row['raeved_plan'] = raeved_plan.model_dump() if raeved_plan else None
+        if int(row.get('trades') or 0) > 0:
+            row['execution_status'] = 'executed'
+        elif assessment.execution_ok:
+            row['execution_status'] = 'eligible'
+        else:
+            row['execution_status'] = 'research'
 
     data['viability_generated_at'] = now.isoformat()
+    data['active_candidates'] = len(active_candidates)
 
 
 @asynccontextmanager
@@ -392,18 +502,20 @@ async def lifespan(app: FastAPI):
     market_task = asyncio.create_task(market.run(), name='futures-market-feed')
     social_task = asyncio.create_task(social.run(process_post), name='threads-poller')
     equity_task = asyncio.create_task(_record_equity_loop(), name='equity-recorder')
-    app.state.tasks = [market_task, social_task, equity_task]
+    candidate_task = asyncio.create_task(_candidate_loop(), name='signal-candidate-monitor')
+    app.state.tasks = [market_task, social_task, equity_task, candidate_task]
     yield
     for task in app.state.tasks:
         task.cancel()
     await asyncio.gather(*app.state.tasks, return_exceptions=True)
+    active_candidates.clear()
     await outcomes.close()
     await social.close()
     await market.close()
     await ai.close()
 
 
-app = FastAPI(title='Raeved Crypto Futures Flow', version='0.4.0', lifespan=lifespan)
+app = FastAPI(title='Raeved Crypto Futures Flow', version='0.5.0', lifespan=lifespan)
 
 
 @app.get('/health')
@@ -419,12 +531,14 @@ async def health() -> dict:
         'market_symbols_live': len(market.latest),
         'market_symbols_expected': len(settings.symbols),
         'market_symbols_discovered': max(0, len(market.symbols) - len(settings.symbols)),
-        'signal_threshold': signals.min_score,
+        'signal_threshold': float(runtime_values['min_signal_score']),
         'paper_leverage': paper.leverage,
         'research_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
         'entry_max_deviation_pct': float(runtime_values['entry_max_deviation_pct']),
         'no_entry_max_age_seconds': int(runtime_values['no_entry_max_age_seconds']),
-        'viability_engine': 'side-aware-binance-path+momentum',
+        'viability_engine': 'fixed-source-score+continuous-binance-adjustment',
+        'active_candidates': len(active_candidates),
+        'derived_plan_policy': 'detection-baseline+pre-detection-ATR',
     }
 
 
@@ -440,6 +554,7 @@ async def state() -> dict:
         'watchlist': list(social.watchlist),
         'prices': prices,
         'portfolio': _portfolio_payload(),
+        'active_candidates': len(active_candidates),
         'activity': activity,
     }
 
@@ -490,6 +605,7 @@ async def get_runtime_settings_endpoint() -> dict:
             'max_daily_loss_pct': settings.max_daily_loss_pct,
             'liquidation_model': 'not implemented',
             'funding_payments': 'not implemented',
+            'candidate_restart_reconstruction': 'not implemented',
         },
     }
 
