@@ -43,6 +43,7 @@ def test_directional_call_can_be_tradeable_with_adaptive_plan_and_market_confirm
     assert assessment.raeved_plan is not None
     assert assessment.raeved_plan.entry_origin == 'adaptive_market'
     assert assessment.raeved_plan.entry_price == 100.4
+    assert assessment.viability.status == 'adaptive_ready'
     assert round(assessment.market_adjustment, 6) == round(assessment.viability_score - 51.5, 6)
 
 
@@ -71,7 +72,7 @@ def test_adaptive_plan_replaces_old_derived_targets_instead_of_creating_a_dead_z
     assert assessment.raeved_plan.targets_origin == 'adaptive_rr_1_2_3'
     assert assessment.viability.tp_hit_count == 0
     assert assessment.viability.target_hits_gate_entry is False
-    assert assessment.viability.status == 'entry_zone'
+    assert assessment.viability.status == 'adaptive_ready'
     assert assessment.viability_score >= 75
     assert assessment.execution_ok is True
 
@@ -124,6 +125,7 @@ def test_high_source_quality_does_not_override_bad_market_viability():
     assert assessment.source_gate_ok is True
     assert assessment.viability_score < 75
     assert assessment.execution_ok is False
+    assert assessment.viability.status == 'adaptive_against'
 
 
 def test_strong_market_does_not_erase_semantic_uncertainty_below_source_floor():
