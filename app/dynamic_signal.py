@@ -149,9 +149,6 @@ def evaluate_dynamic_signal(
         )
 
     plan = adaptive_plan or source_reference
-    # Adaptive TP/SL did not exist historically, so do not back-test those live
-    # levels against bars before the instant they were created. Momentum still uses
-    # the supplied historical bars and remains the primary live market confirmation.
     path_start = now_dt if adaptive_plan else _utc(plan_start_at or post_created_at)
 
     result = evaluate_signal_viability(
@@ -171,6 +168,48 @@ def evaluate_dynamic_signal(
         history_truncated=history_truncated,
         target_hits_gate_entry=False,
     )
+
+    # An adaptive entry is intentionally centered on the current market, so being
+    # "inside the entry zone" is not enough by itself. Require actual short-term
+    # directional confirmation before an adaptive trade can cross the entry gate.
+    if adaptive_plan and event_type in CANDIDATE_EVENT_TYPES:
+        momentum = result.momentum_state
+        if momentum == 'supportive':
+            result = replace(
+                result,
+                status='adaptive_ready',
+                label='ADAPTIVE SETUP · CONFIRMED',
+                execution_ok=True,
+                viability_score=84.0,
+                reason='Raeved rebuilt the plan at current market price and recent momentum supports the source direction.',
+            )
+        elif momentum == 'recovering':
+            result = replace(
+                result,
+                status='adaptive_ready',
+                label='ADAPTIVE SETUP · RECOVERING',
+                execution_ok=True,
+                viability_score=78.0,
+                reason='Raeved rebuilt the plan at current market price and 1m/5m momentum is recovering toward the source direction.',
+            )
+        elif momentum == 'opposing':
+            result = replace(
+                result,
+                status='adaptive_against',
+                label='ADAPTIVE SETUP · TREND AGAINST',
+                execution_ok=False,
+                viability_score=45.0,
+                reason='The adaptive plan is valid geometrically, but recent Binance momentum still opposes the source direction.',
+            )
+        else:
+            result = replace(
+                result,
+                status='adaptive_wait',
+                label='ADAPTIVE SETUP · WAIT FOR CONFIRMATION',
+                execution_ok=False,
+                viability_score=68.0,
+                reason='The adaptive plan is valid, but market confirmation is not yet strong enough to enter.',
+            )
 
     if event_type in LIFECYCLE_TYPES or event_type not in CANDIDATE_EVENT_TYPES:
         result = replace(
