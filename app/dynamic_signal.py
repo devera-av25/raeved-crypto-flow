@@ -173,9 +173,6 @@ def evaluate_dynamic_signal(
         stop_loss=plan.stop_loss if plan else None,
         bars=bars,
         max_chase_pct=max_chase_pct,
-        # Compatibility with the lower-level viability API while freshness is
-        # owned exclusively by Threads ingestion/candidate lifetime.
-        no_entry_max_age_seconds=10**12,
         now=now_dt,
         history_truncated=history_truncated,
         target_hits_gate_entry=target_hits_gate_entry,
