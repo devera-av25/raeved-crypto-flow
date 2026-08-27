@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from app.ai import ground_analysis_assets, ground_trade_plan
+from app.ai import ground_analysis_assets, ground_trade_plan, normalize_score_dimensions
 from app.models import AIAnalysis, SocialPost, TradePlanExtraction
 
 
@@ -177,3 +177,42 @@ def test_trade_plan_keeps_source_leverage_only_when_literal():
     assert grounded.trade_plan.source_leverage_min == 25
     assert grounded.trade_plan.source_leverage_max == 50
     assert grounded.trade_plan.margin_mode == 'cross'
+
+
+def test_all_zero_placeholder_score_dimensions_are_made_conservative():
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['BTC'],
+        event_type='new_trade_setup',
+        direction='bullish',
+        impact=0,
+        confidence=0,
+        urgency=0,
+        risk=0,
+        requires_verification=False,
+    )
+
+    normalized = normalize_score_dimensions(analysis)
+
+    assert normalized.risk == 1
+    assert normalized.requires_verification is True
+
+
+def test_meaningful_score_dimensions_are_preserved():
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['BTC'],
+        event_type='new_trade_setup',
+        direction='bullish',
+        impact=0.8,
+        confidence=0.9,
+        urgency=0.7,
+        risk=0.3,
+    )
+
+    normalized = normalize_score_dimensions(analysis)
+
+    assert normalized.impact == 0.8
+    assert normalized.confidence == 0.9
+    assert normalized.urgency == 0.7
+    assert normalized.risk == 0.3
