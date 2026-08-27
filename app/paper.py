@@ -8,44 +8,82 @@ from .models import AIAnalysis, PaperExit, PaperTrade, Signal
 
 @dataclass
 class PaperPortfolio:
-    """Simple USD-M futures paper account using one-way signed positions.
+    """USD-M paper account with signal-isolated futures trades.
 
-    ``open_lots`` preserves each signal fill inside the aggregated one-way
-    position. Every new lot may also carry its own immutable execution TP/SL plan.
+    ``open_lots`` is authoritative. Every executed signal remains an independent
+    trade with its own side, fill, remaining quantity and immutable TP/SL plan.
+    LONG and SHORT trades for the same symbol may coexist. ``positions`` and
+    ``avg_costs`` are compatibility/reporting summaries only; risk, margin and PnL
+    are calculated from the individual open lots so opposite trades never erase
+    each other's lifecycle.
     """
 
     cash_usdt: float
     leverage: float = 1.0
+    # Net signed quantity by symbol, retained for compact exposure snapshots.
     positions: dict[str, float] = field(default_factory=dict)
+    # Average entry for the net/dominant side only; never used for trade PnL.
     avg_costs: dict[str, float] = field(default_factory=dict)
+    # Independent signal trades grouped only for lookup by symbol.
     open_lots: dict[str, list[dict]] = field(default_factory=dict)
     realized_pnl_usdt: float = 0.0
 
+    def _iter_open_lots(self):
+        for symbol, lots in self.open_lots.items():
+            for lot in lots:
+                quantity = max(0.0, float(lot.get('quantity') or 0.0))
+                if quantity <= 1e-12:
+                    continue
+                yield symbol, lot, quantity
+
     def unrealized_pnl(self, prices: dict[str, float]) -> float:
         pnl = 0.0
-        for symbol, qty in self.positions.items():
+        for symbol, lot, quantity in self._iter_open_lots():
             price = prices.get(symbol)
-            avg_entry = self.avg_costs.get(symbol)
-            if price is None or avg_entry is None:
+            entry = float(lot.get('fill_price') or 0.0)
+            side = str(lot.get('side') or '').upper()
+            if price is None or entry <= 0 or side not in {'LONG', 'SHORT'}:
                 continue
-            pnl += qty * (price - avg_entry)
+            direction = 1.0 if side == 'LONG' else -1.0
+            pnl += quantity * (float(price) - entry) * direction
         return pnl
 
     def equity(self, prices: dict[str, float]) -> float:
         return self.cash_usdt + self.unrealized_pnl(prices)
 
     def used_margin(self, prices: dict[str, float]) -> float:
+        """Gross isolated-trade margin; opposite sides do not net margin away."""
         leverage = max(float(self.leverage), 1.0)
-        return sum(abs(qty * prices.get(symbol, 0.0)) / leverage for symbol, qty in self.positions.items())
+        total = 0.0
+        for symbol, _lot, quantity in self._iter_open_lots():
+            price = max(0.0, float(prices.get(symbol, 0.0) or 0.0))
+            total += quantity * price / leverage
+        return total
 
     def available_margin(self, prices: dict[str, float]) -> float:
         return max(0.0, self.equity(prices) - self.used_margin(prices))
 
     def gross_notional(self, prices: dict[str, float]) -> float:
-        return sum(abs(qty * prices.get(symbol, 0.0)) for symbol, qty in self.positions.items())
+        total = 0.0
+        for symbol, _lot, quantity in self._iter_open_lots():
+            total += quantity * max(0.0, float(prices.get(symbol, 0.0) or 0.0))
+        return total
 
     def net_notional(self, prices: dict[str, float]) -> float:
-        return sum(qty * prices.get(symbol, 0.0) for symbol, qty in self.positions.items())
+        total = 0.0
+        for symbol, lot, quantity in self._iter_open_lots():
+            price = max(0.0, float(prices.get(symbol, 0.0) or 0.0))
+            side = str(lot.get('side') or '').upper()
+            sign = 1.0 if side == 'LONG' else -1.0 if side == 'SHORT' else 0.0
+            total += sign * quantity * price
+        return total
+
+    def symbol_gross_notional(self, symbol: str, market_price: float) -> float:
+        price = max(0.0, float(market_price or 0.0))
+        return sum(
+            max(0.0, float(lot.get('quantity') or 0.0)) * price
+            for lot in self.open_lots.get(symbol, [])
+        )
 
     def add_open_lot(
         self,
@@ -67,48 +105,39 @@ class PaperPortfolio:
             'execution_plan': execution_plan.model_dump() if execution_plan else None,
             'targets_hit': 0,
         })
-
-    def reduce_open_lots(self, symbol: str, quantity: float) -> list[dict]:
-        """Reduce contributing lots FIFO and return the exact closed portions."""
-
-        remaining = max(0.0, float(quantity))
-        lots = list(self.open_lots.get(symbol, []))
-        kept: list[dict] = []
-        closed: list[dict] = []
-        for raw in lots:
-            lot = dict(raw)
-            lot_qty = max(0.0, float(lot.get('quantity') or 0.0))
-            if remaining > 0 and lot_qty > 0:
-                reduction = min(lot_qty, remaining)
-                if reduction > 0:
-                    portion = dict(lot)
-                    portion['quantity'] = reduction
-                    closed.append(portion)
-                    lot_qty -= reduction
-                    remaining -= reduction
-            if lot_qty > 1e-12:
-                lot['quantity'] = lot_qty
-                kept.append(lot)
-        if kept:
-            self.open_lots[symbol] = kept
-        else:
-            self.open_lots.pop(symbol, None)
-        return closed
+        self.rebuild_symbol_from_lots(signal.symbol)
 
     def rebuild_symbol_from_lots(self, symbol: str) -> None:
-        lots = [dict(lot) for lot in self.open_lots.get(symbol, []) if float(lot.get('quantity') or 0) > 1e-12]
+        """Refresh net exposure summaries without merging independent trades."""
+        lots = [
+            dict(lot)
+            for lot in self.open_lots.get(symbol, [])
+            if float(lot.get('quantity') or 0.0) > 1e-12
+        ]
         if not lots:
             self.open_lots.pop(symbol, None)
             self.positions.pop(symbol, None)
             self.avg_costs.pop(symbol, None)
             return
-        side = str(lots[0].get('side') or '').upper()
-        sign = 1.0 if side == 'LONG' else -1.0
-        total_qty = sum(float(lot['quantity']) for lot in lots)
-        cost = sum(float(lot['quantity']) * float(lot['fill_price']) for lot in lots)
-        self.positions[symbol] = sign * total_qty
-        self.avg_costs[symbol] = cost / total_qty
+
         self.open_lots[symbol] = lots
+        long_lots = [lot for lot in lots if str(lot.get('side') or '').upper() == 'LONG']
+        short_lots = [lot for lot in lots if str(lot.get('side') or '').upper() == 'SHORT']
+        long_qty = sum(float(lot['quantity']) for lot in long_lots)
+        short_qty = sum(float(lot['quantity']) for lot in short_lots)
+        net_qty = long_qty - short_qty
+        # Keep the symbol in this summary even when perfectly hedged so callers
+        # can still discover its independent open trades through ``open_lots``.
+        self.positions[symbol] = net_qty
+
+        net_side_lots = long_lots if net_qty > 1e-12 else short_lots if net_qty < -1e-12 else []
+        side_qty = sum(float(lot['quantity']) for lot in net_side_lots)
+        if side_qty > 1e-12:
+            self.avg_costs[symbol] = sum(
+                float(lot['quantity']) * float(lot['fill_price']) for lot in net_side_lots
+            ) / side_qty
+        else:
+            self.avg_costs[symbol] = 0.0
 
 
 def _asset_to_symbol(asset: str) -> str | None:
@@ -170,7 +199,7 @@ class SignalEngine:
 
 
 class FuturesPaperExecutor:
-    """USD-M futures simulation only; it cannot place real exchange orders."""
+    """USD-M futures paper simulator with one independent trade per signal."""
 
     def __init__(
         self,
@@ -207,7 +236,8 @@ class FuturesPaperExecutor:
         all_prices: dict[str, float],
         execution_plan: PaperExecutionPlan | None = None,
     ) -> PaperTrade | None:
-        if signal.side == 'NONE' or market_price <= 0:
+        """Open a new signal-isolated trade; never close an opposite signal trade."""
+        if signal.side not in {'LONG', 'SHORT'} or market_price <= 0:
             return None
 
         equity = self.portfolio.equity(all_prices)
@@ -215,67 +245,38 @@ class FuturesPaperExecutor:
             return None
 
         leverage = max(self.leverage, 1.0)
-        current_qty = self.portfolio.positions.get(signal.symbol, 0.0)
-        current_notional = abs(current_qty * market_price)
-        order_sign = 1.0 if signal.side == 'LONG' else -1.0
-        same_direction = current_qty == 0 or (current_qty > 0 and order_sign > 0) or (current_qty < 0 and order_sign < 0)
-
-        if same_direction:
-            current_margin = current_notional / leverage
-            max_asset_margin = equity * self.max_asset_exposure_pct
-            order_margin = min(
-                equity * self.max_position_pct,
-                max(0.0, max_asset_margin - current_margin),
-                self.portfolio.available_margin(all_prices),
-            )
-            if order_margin <= 0:
-                return None
-            requested_notional = order_margin * leverage
-        else:
-            requested_notional = min(equity * self.max_position_pct * leverage, current_notional)
-            if requested_notional <= 0:
-                return None
+        # Asset exposure is a gross risk limit. LONG and SHORT trades both consume
+        # capacity because each has its own stop and can lose independently.
+        current_asset_notional = self.portfolio.symbol_gross_notional(signal.symbol, market_price)
+        current_asset_margin = current_asset_notional / leverage
+        max_asset_margin = equity * self.max_asset_exposure_pct
+        order_margin = min(
+            equity * self.max_position_pct,
+            max(0.0, max_asset_margin - current_asset_margin),
+            self.portfolio.available_margin(all_prices),
+        )
+        if order_margin <= 0:
+            return None
 
         fill_price = self.expected_fill_price(signal.side, market_price)
-        if same_direction and execution_plan is not None:
+        if execution_plan is not None:
             if not execution_plan.valid:
                 return None
             tolerance = max(abs(fill_price) * 1e-9, 1e-12)
             if abs(float(execution_plan.entry_price) - fill_price) > tolerance:
                 return None
 
+        requested_notional = order_margin * leverage
         quantity = requested_notional / fill_price
-        if not same_direction:
-            quantity = min(quantity, abs(current_qty))
         if quantity <= 0:
             return None
 
         notional = quantity * fill_price
         fee = notional * self.fee_rate
         trade_id = str(uuid.uuid4())
-        realized = 0.0
 
-        if same_direction:
-            self.portfolio.add_open_lot(signal, trade_id, quantity, fill_price, execution_plan)
-            self.portfolio.rebuild_symbol_from_lots(signal.symbol)
-        else:
-            current_side = 'LONG' if current_qty > 0 else 'SHORT'
-            direction = 1.0 if current_side == 'LONG' else -1.0
-            closed = self.portfolio.reduce_open_lots(signal.symbol, quantity)
-            closed_qty = 0.0
-            for portion in closed:
-                q = float(portion.get('quantity') or 0.0)
-                entry = float(portion.get('fill_price') or 0.0)
-                realized += q * (fill_price - entry) * direction
-                closed_qty += q
-            # Legacy/restarted positions may not have lot attribution yet.
-            if closed_qty + 1e-12 < quantity:
-                avg_entry = float(self.portfolio.avg_costs.get(signal.symbol, 0.0))
-                realized += (quantity - closed_qty) * (fill_price - avg_entry) * direction
-            self.portfolio.rebuild_symbol_from_lots(signal.symbol)
-
-        self.portfolio.realized_pnl_usdt += realized
-        self.portfolio.cash_usdt += realized - fee
+        self.portfolio.add_open_lot(signal, trade_id, quantity, fill_price, execution_plan)
+        self.portfolio.cash_usdt -= fee
 
         return PaperTrade(
             id=trade_id,
@@ -302,11 +303,11 @@ class FuturesPaperExecutor:
         return base * (1 + exit_slip)
 
     def manage_exit_triggers(self, all_prices: dict[str, float]) -> list[PaperExit]:
-        """Apply per-lot execution TP/SL plans to current mark prices.
+        """Apply each trade's own TP/SL plan independently.
 
-        Source and derived targets both manage an already-open lot. Multiple TPs
-        scale out equally; the final target closes the remainder. SL always closes
-        all remaining quantity for that lot.
+        Multiple trades for the same contract, including simultaneous LONG and
+        SHORT trades, never share Entry/TP/SL state. Multiple TPs scale out equally;
+        the final target closes the remainder. SL closes only that trade's remainder.
         """
 
         exits: list[PaperExit] = []
