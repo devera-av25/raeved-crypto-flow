@@ -6,11 +6,12 @@ from .derived_plan import RaevedDerivedPlan
 from .viability import LIFECYCLE_TYPES, SignalViability, evaluate_signal_viability
 
 
+# Market analysis is deliberately excluded: a post must be classified as a
+# fresh directional call or new setup before market movement can make it tradeable.
 CANDIDATE_EVENT_TYPES = {
     'new_trade_setup',
     'trade_signal',
     'directional_call',
-    'market_analysis',
 }
 
 
@@ -79,9 +80,6 @@ def _assessment(
     market_score = max(0.0, min(100.0, float(result.viability_score)))
     source_gate_ok = source_score >= source_score_floor
 
-    # Market viability stays independent from source quality. Execution requires
-    # both a minimally trustworthy semantic interpretation and sufficiently good
-    # current market conditions.
     execution_ok = bool(
         result.execution_ok
         and source_gate_ok
@@ -182,7 +180,7 @@ def evaluate_dynamic_signal(
             reason=(
                 f'{event_type.replace("_", " ")} is lifecycle context, not a new entry.'
                 if event_type in LIFECYCLE_TYPES
-                else f'{event_type.replace("_", " ")} is not a directional candidate class.'
+                else f'{event_type.replace("_", " ")} is not a fresh directional signal class.'
             ),
         )
         return _assessment(
@@ -193,8 +191,6 @@ def evaluate_dynamic_signal(
             plan=plan,
         )
 
-    # "NOW" belongs to source semantics. Even though Raeved has a complete
-    # derived plan, an old immediate-entry instruction must not be revived later.
     if source_entry_kind == 'market_now':
         age_seconds = max(0.0, (now_dt - post_dt).total_seconds())
         if age_seconds > max(0, int(no_entry_max_age_seconds)):
