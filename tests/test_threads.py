@@ -30,7 +30,9 @@ async def test_threads_profile_posts_are_normalized():
             },
         )
 
-    provider = ThreadsOfficialProvider('token', ['example'])
+    # This test covers normalization/auth only; disable age filtering so the
+    # fixture timestamp does not become stale as wall-clock time advances.
+    provider = ThreadsOfficialProvider('token', ['example'], max_post_age_seconds=0)
     await provider.client.aclose()
     provider.client = httpx.AsyncClient(
         base_url='https://graph.threads.net',
