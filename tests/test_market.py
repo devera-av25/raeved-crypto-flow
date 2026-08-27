@@ -141,9 +141,9 @@ async def test_historical_price_falls_back_to_mark_kline_open():
 @pytest.mark.asyncio
 async def test_mark_price_klines_are_parsed_and_briefly_cached():
     calls = 0
-    end = datetime.now(timezone.utc)
+    end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
     start = end - timedelta(minutes=3)
-    open_ms = int(start.replace(second=0, microsecond=0).timestamp() * 1000)
+    open_ms = int(start.timestamp() * 1000)
 
     async def handler(request: httpx.Request) -> httpx.Response:
         nonlocal calls
