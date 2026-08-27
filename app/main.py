@@ -33,8 +33,6 @@ market = BinanceFuturesPriceFeed(
     rest_base=settings.binance_futures_rest_base,
 )
 ai = DeepSeekAnalyzer(settings.deepseek_api_key, settings.deepseek_base_url, settings.deepseek_model)
-# The SignalEngine threshold is only a semantic source-quality floor. Live
-# tradeability is decided separately by deterministic market viability.
 signals = SignalEngine(settings.min_source_score)
 paper = FuturesPaperExecutor(
     settings.starting_cash_usdt,
@@ -62,8 +60,6 @@ else:
     )
 
 outcomes = OutcomeTracker(store, market)
-# In-memory candidates are intentionally cheap and deterministic: DeepSeek is
-# called once per post; this registry only re-evaluates Binance market movement.
 active_candidates: dict[int, dict] = {}
 
 
@@ -82,7 +78,6 @@ def _normalize_watchlist(values: list[str]) -> list[str]:
 def _base_runtime_settings() -> dict:
     return {
         'min_source_score': float(settings.min_source_score),
-        # Backwards-compatible name: this is the market viability threshold.
         'min_signal_score': float(settings.min_signal_score),
         'max_position_pct': float(settings.max_position_pct),
         'max_asset_exposure_pct': float(settings.max_asset_exposure_pct),
@@ -265,8 +260,6 @@ async def process_post(post: SocialPost) -> None:
     if not await store.save_post_if_new(post):
         return
 
-    # DeepSeek is called once to interpret the source. From this point onward,
-    # market-driven score changes are deterministic and use Binance only.
     ai_started_at = datetime.now(timezone.utc)
     try:
         analysis = await ai.analyze(post)
@@ -275,8 +268,6 @@ async def process_post(post: SocialPost) -> None:
         return
     ai_completed_at = datetime.now(timezone.utc)
 
-    # Terminal lifecycle posts are useful only to stop an existing monitored
-    # setup. They are intentionally NOT persisted as fresh signals/outcomes.
     if should_cancel_prior_signal(analysis):
         for asset in analysis.assets:
             symbol = _asset_symbol(asset)
@@ -290,11 +281,6 @@ async def process_post(post: SocialPost) -> None:
         )
         return
 
-    # Historical results, promo/performance posts, questions, generic analysis,
-    # prior-signal references and non-terminal lifecycle updates stay only in the
-    # raw posts archive. If the referenced original signal is still inside the
-    # research window it is already represented by its own active candidate/row;
-    # this follow-up never creates a duplicate or a backdated new opportunity.
     if not is_current_signal_candidate(analysis):
         log.info(
             'Dropped non-current post %s from signal analytics: event=%s relevant=%s assets=%s direction=%s',
@@ -335,15 +321,10 @@ async def process_post(post: SocialPost) -> None:
             log.info('No Binance USD-M futures contract for %s; research signal stored only', signal.symbol)
             continue
 
-        # This should normally be unreachable because lifecycle event types are
-        # filtered before persistence, but keep the guard defensive.
         if analysis.event_type in LIFECYCLE_TYPES:
             continue
 
         call_side = _call_side(analysis.direction)
-        # A signal-like post such as "BTC ENTRY 75000" may be retained for audit
-        # with neutral direction, but it cannot become tradeable until direction
-        # is established explicitly or by unambiguous grounded TP/SL geometry.
         if call_side == 'NONE' or analysis.event_type not in CANDIDATE_EVENT_TYPES:
             continue
 
@@ -355,10 +336,6 @@ async def process_post(post: SocialPost) -> None:
         except Exception:
             log.debug('Source-time candidate price unavailable for %s', signal.symbol, exc_info=True)
 
-        # All clear directional candidates are monitored. A source score below the
-        # semantic floor can still be researched, but market movement cannot erase
-        # uncertainty about what the post meant. Conversely, missing Entry/TP/SL
-        # does not block the candidate because Raeved derives a complete plan.
         active_candidates[signal_id] = {
             'signal': signal,
             'post': post,
@@ -372,8 +349,6 @@ async def process_post(post: SocialPost) -> None:
 
 
 async def _candidate_loop() -> None:
-    """Continuously re-score active signals from Binance; never calls DeepSeek."""
-
     semaphore = asyncio.Semaphore(6)
     while True:
         ids = list(active_candidates)
@@ -416,6 +391,34 @@ def _portfolio_payload() -> dict:
         margin = notional / leverage
         unrealized = quantity * (current_price - avg_entry)
         roe = (unrealized / margin) * 100 if margin > 0 else None
+
+        raw_lots = list(paper.portfolio.open_lots.get(symbol, []))
+        open_fills = []
+        source_names: list[str] = []
+        seen_sources: set[str] = set()
+        for raw_lot in raw_lots:
+            lot = dict(raw_lot)
+            lot_qty = max(0.0, float(lot.get('quantity') or 0.0))
+            fill_price = max(0.0, float(lot.get('fill_price') or 0.0))
+            lot_side = str(lot.get('side') or ('LONG' if quantity > 0 else 'SHORT')).upper()
+            username = str(lot.get('username') or '')
+            direction = 1.0 if lot_side == 'LONG' else -1.0
+            lot_unrealized = lot_qty * (current_price - fill_price) * direction
+            open_fills.append({
+                'post_id': lot.get('post_id'),
+                'username': username,
+                'side': lot_side,
+                'quantity': lot_qty,
+                'fill_price': fill_price,
+                'source_score': lot.get('source_score'),
+                'current_notional_usdt': lot_qty * current_price,
+                'unrealized_pnl_usdt': lot_unrealized,
+            })
+            key = username.lower()
+            if username and key not in seen_sources:
+                seen_sources.add(key)
+                source_names.append(username)
+
         positions.append({
             'symbol': symbol,
             'side': 'LONG' if quantity > 0 else 'SHORT',
@@ -432,6 +435,10 @@ def _portfolio_payload() -> dict:
             'unrealized_pnl_pct': roe,
             'roe_pct': roe,
             'weight_pct': (margin / equity) * 100 if equity > 0 else 0,
+            'open_fill_count': len(open_fills),
+            'open_source_count': len(source_names),
+            'open_sources': source_names,
+            'open_fills': open_fills,
         })
 
     unrealized = paper.portfolio.unrealized_pnl(prices)
@@ -451,13 +458,13 @@ def _portfolio_payload() -> dict:
         'pnl_pct': ((equity / settings.starting_cash_usdt) - 1) * 100 if settings.starting_cash_usdt else 0,
         'realized_pnl_usdt': paper.portfolio.realized_pnl_usdt,
         'unrealized_pnl_usdt': unrealized,
+        'open_position_count': len(positions),
+        'open_fill_count': sum(int(position['open_fill_count']) for position in positions),
         'positions': positions,
     }
 
 
 async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
-    """Attach fresh market-derived viability and a stable Raeved fallback plan."""
-
     rows = list(data.get('recent_outcomes') or [])
     if not rows:
         return
@@ -567,7 +574,7 @@ async def lifespan(app: FastAPI):
     await ai.close()
 
 
-app = FastAPI(title='Raeved Crypto Futures Flow', version='0.7.0', lifespan=lifespan)
+app = FastAPI(title='Raeved Crypto Futures Flow', version='0.8.0', lifespan=lifespan)
 
 
 @app.get('/health')
@@ -585,14 +592,14 @@ async def health() -> dict:
         'market_symbols_discovered': max(0, len(market.symbols) - len(settings.symbols)),
         'source_score_floor': float(runtime_values['min_source_score']),
         'viability_threshold': float(runtime_values['min_signal_score']),
-        # Compatibility key for older clients; it now means viability threshold.
         'signal_threshold': float(runtime_values['min_signal_score']),
         'paper_leverage': paper.leverage,
         'research_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
         'entry_max_deviation_pct': float(runtime_values['entry_max_deviation_pct']),
         'no_entry_max_age_seconds': int(runtime_values['no_entry_max_age_seconds']),
-        'viability_engine': 'semantic-source-gate+independent-derived-plan-market-V',
+        'viability_engine': 'semantic-source-gate+derived-targets-advisory+market-V',
         'signal_filter': 'fresh-current-signals-only',
+        'position_attribution': 'open-signal-lots',
         'active_candidates': len(active_candidates),
         'derived_plan_policy': 'detection-baseline+pre-detection-ATR',
     }
