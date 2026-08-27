@@ -1,5 +1,5 @@
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 
@@ -91,8 +91,6 @@ def _directional_momentum(
     now: datetime,
     minutes: int,
 ) -> float | None:
-    from datetime import timedelta
-
     reference = _price_at_or_before(bars, now - timedelta(minutes=minutes))
     raw = _pct_change(current_price, reference) if reference else None
     if raw is None:
@@ -105,6 +103,17 @@ def _momentum_state(m1: float | None, m5: float | None, m15: float | None) -> st
     available = [value for value in (m1, m5, m15) if value is not None]
     if not available:
         return 'unknown'
+
+    # Detect a genuine short-term turn before allowing an older 15m move to
+    # dominate the label. This is important for the "better price" question:
+    # LONG below entry can be recovering, and SHORT above entry can likewise be
+    # turning back down, even while the longer window is still adverse.
+    short_supportive = m1 is not None and m5 is not None and m1 > 0.05 and m5 > 0.05
+    short_opposing = m1 is not None and m5 is not None and m1 < -0.05 and m5 < -0.05
+    if short_supportive and m15 is not None and m15 < -0.20:
+        return 'recovering'
+    if short_opposing and m15 is not None and m15 > 0.20:
+        return 'weakening'
 
     # Five- and fifteen-minute movement carry more weight than one minute noise.
     weighted = 0.0
@@ -120,14 +129,19 @@ def _momentum_state(m1: float | None, m5: float | None, m15: float | None) -> st
         return 'supportive'
     if score <= -0.20:
         return 'opposing'
-    if m1 is not None and m5 is not None and m1 > 0.05 and m5 > 0.05:
+    if short_supportive:
         return 'recovering'
-    if m1 is not None and m5 is not None and m1 < -0.05 and m5 < -0.05:
+    if short_opposing:
         return 'weakening'
     return 'mixed'
 
 
-def _path_extremes(post_created_at: datetime, source_time_price: float | None, bars: list[dict], current_price: float) -> tuple[float, float]:
+def _path_extremes(
+    post_created_at: datetime,
+    source_time_price: float | None,
+    bars: list[dict],
+    current_price: float,
+) -> tuple[float, float]:
     post_time = _utc(post_created_at)
     highs: list[float] = [current_price]
     lows: list[float] = [current_price]
@@ -140,10 +154,12 @@ def _path_extremes(post_created_at: datetime, source_time_price: float | None, b
         if not isinstance(open_time, datetime):
             continue
         open_time = _utc(open_time)
+        minute_start = open_time.replace(second=0, microsecond=0)
+        minute_end = minute_start + timedelta(minutes=1)
         # The minute containing the Threads timestamp may include a high/low
         # that happened before the post. Ignore that bar's extremes rather than
         # falsely claiming a TP/SL was touched after the signal.
-        if open_time.replace(second=0, microsecond=0) <= post_time < open_time.replace(second=0, microsecond=0).replace(second=59, microsecond=999999):
+        if minute_start <= post_time < minute_end:
             continue
         if open_time <= post_time:
             continue
