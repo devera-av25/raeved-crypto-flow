@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse
 
 truststore.inject_into_ssl()
 
-from .ai import DeepSeekAnalyzer
+from .ai import DeepSeekAnalyzer, is_current_signal_candidate, should_cancel_prior_signal
 from .analytics import OutcomeTracker
 from .config import get_settings
 from .dashboard import dashboard_html
@@ -149,6 +149,17 @@ def _cancel_source_candidates(username: str, symbol: str) -> None:
             active_candidates.pop(signal_id, None)
 
 
+def _asset_symbol(asset: str) -> str | None:
+    value = str(asset or '').strip().upper().lstrip('$#')
+    value = value.replace('/USDT', '').replace('-USDT', '').replace('_USDT', '')
+    if value.endswith('USDT') and len(value) > 4:
+        value = value[:-4]
+    value = ''.join(char for char in value if char.isalnum())
+    if not value or value == 'USDT':
+        return None
+    return f'{value}USDT'
+
+
 async def _assess_candidate(candidate: dict, current_snapshot=None):
     signal = candidate['signal']
     post = candidate['post']
@@ -264,13 +275,43 @@ async def process_post(post: SocialPost) -> None:
         return
     ai_completed_at = datetime.now(timezone.utc)
 
+    # Terminal lifecycle posts are useful only to stop an existing monitored
+    # setup. They are intentionally NOT persisted as fresh signals/outcomes.
+    if should_cancel_prior_signal(analysis):
+        for asset in analysis.assets:
+            symbol = _asset_symbol(asset)
+            if symbol:
+                _cancel_source_candidates(post.username, symbol)
+        log.info(
+            'Dropped terminal lifecycle post %s from signal analytics: event=%s assets=%s',
+            post.id,
+            analysis.event_type,
+            analysis.assets,
+        )
+        return
+
+    # Historical results, promo/performance posts, questions, generic analysis,
+    # prior-signal references and non-terminal lifecycle updates stay only in the
+    # raw posts archive. If the referenced original signal is still inside the
+    # research window it is already represented by its own active candidate/row;
+    # this follow-up never creates a duplicate or a backdated new opportunity.
+    if not is_current_signal_candidate(analysis):
+        log.info(
+            'Dropped non-current post %s from signal analytics: event=%s relevant=%s assets=%s direction=%s',
+            post.id,
+            analysis.event_type,
+            analysis.relevant,
+            analysis.assets,
+            analysis.direction,
+        )
+        return
+
     built_signals = signals.build(post.id, post.username, analysis)
     if not built_signals:
         log.info(
-            'LLM classified post %s from @%s as non-actionable research content: relevant=%s assets=%s direction=%s',
+            'Fresh-signal interpretation produced no grounded asset for post %s from @%s: assets=%s direction=%s',
             post.id,
             post.username,
-            analysis.relevant,
             analysis.assets,
             analysis.direction,
         )
@@ -294,11 +335,15 @@ async def process_post(post: SocialPost) -> None:
             log.info('No Binance USD-M futures contract for %s; research signal stored only', signal.symbol)
             continue
 
+        # This should normally be unreachable because lifecycle event types are
+        # filtered before persistence, but keep the guard defensive.
         if analysis.event_type in LIFECYCLE_TYPES:
-            _cancel_source_candidates(signal.username, signal.symbol)
             continue
 
         call_side = _call_side(analysis.direction)
+        # A signal-like post such as "BTC ENTRY 75000" may be retained for audit
+        # with neutral direction, but it cannot become tradeable until direction
+        # is established explicitly or by unambiguous grounded TP/SL geometry.
         if call_side == 'NONE' or analysis.event_type not in CANDIDATE_EVENT_TYPES:
             continue
 
@@ -522,7 +567,7 @@ async def lifespan(app: FastAPI):
     await ai.close()
 
 
-app = FastAPI(title='Raeved Crypto Futures Flow', version='0.6.0', lifespan=lifespan)
+app = FastAPI(title='Raeved Crypto Futures Flow', version='0.7.0', lifespan=lifespan)
 
 
 @app.get('/health')
@@ -547,6 +592,7 @@ async def health() -> dict:
         'entry_max_deviation_pct': float(runtime_values['entry_max_deviation_pct']),
         'no_entry_max_age_seconds': int(runtime_values['no_entry_max_age_seconds']),
         'viability_engine': 'semantic-source-gate+independent-derived-plan-market-V',
+        'signal_filter': 'fresh-current-signals-only',
         'active_candidates': len(active_candidates),
         'derived_plan_policy': 'detection-baseline+pre-detection-ATR',
     }
