@@ -6,8 +6,6 @@ from .derived_plan import RaevedDerivedPlan
 from .viability import LIFECYCLE_TYPES, SignalViability, evaluate_signal_viability
 
 
-# Market analysis is deliberately excluded: a post must be classified as a
-# fresh directional call or new setup before market movement can make it tradeable.
 CANDIDATE_EVENT_TYPES = {
     'new_trade_setup',
     'trade_signal',
@@ -17,16 +15,7 @@ CANDIDATE_EVENT_TYPES = {
 
 @dataclass(frozen=True)
 class DynamicSignalAssessment:
-    """Fixed semantic source score plus independent deterministic market viability.
-
-    The two scores deliberately answer different questions:
-    - source_score: did Raeved clearly understand a directional source call?
-    - viability_score: is the effective trade plan still attractive *now* based
-      on Binance movement?
-
-    ``market_adjustment`` is retained only as a backwards-compatible display
-    delta (V - source score). It is NOT used to calculate V or execution.
-    """
+    """Fixed semantic source score plus independent deterministic market viability."""
 
     source_score: float
     market_adjustment: float
@@ -53,6 +42,14 @@ class DynamicSignalAssessment:
         payload['market_adjustment'] = round(float(self.market_adjustment), 2)
         payload['market_delta_vs_source'] = round(float(self.market_adjustment), 2)
         payload['raeved_plan'] = self.raeved_plan.model_dump() if self.raeved_plan else None
+        payload['target_basis'] = (
+            'source'
+            if self.raeved_plan and self.raeved_plan.targets_origin == 'source'
+            else 'raeved-derived'
+        )
+        payload['derived_targets_advisory'] = bool(
+            self.raeved_plan and self.raeved_plan.targets_origin != 'source'
+        )
         return payload
 
 
@@ -131,8 +128,13 @@ def evaluate_dynamic_signal(
 
     Source quality is frozen when DeepSeek interprets the post. Raeved fills any
     missing Entry/TP/SL once at detection, producing an effective plan. From then
-    on V is calculated entirely from that effective plan and Binance movement;
-    source-plan completeness is informational and never an additive V penalty.
+    on V is calculated entirely from that effective plan and Binance movement.
+
+    Source-authored TPs are authoritative for lateness. Raeved-derived 1R/2R/3R
+    targets remain visible for risk/research, but crossing them does not hard-cap
+    V or prevent a candidate from becoming executable. Otherwise a signal with
+    no source plan can jump directly from "wait" to "TP hit" as soon as market
+    confirmation arrives, which defeats the purpose of the derived baseline.
     """
 
     event_type = str(event_type or 'other')
@@ -151,6 +153,7 @@ def evaluate_dynamic_signal(
     )
     path_start = post_dt if fully_source_authored else plan_dt
     path_source_price = source_time_price if fully_source_authored else None
+    target_hits_gate_entry = bool(plan and plan.targets_origin == 'source')
 
     result = evaluate_signal_viability(
         side=side,
@@ -168,6 +171,7 @@ def evaluate_dynamic_signal(
         no_entry_max_age_seconds=no_entry_max_age_seconds,
         now=now_dt,
         history_truncated=history_truncated,
+        target_hits_gate_entry=target_hits_gate_entry,
     )
 
     if event_type in LIFECYCLE_TYPES or event_type not in CANDIDATE_EVENT_TYPES:
