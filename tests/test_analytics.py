@@ -71,6 +71,11 @@ async def test_signal_outcome_analytics_tracks_returns_latency_and_trade_plan(tm
         baseline_at=price_ready,
         price_ready_at=price_ready,
         market_supported=True,
+        source_time_price=99.0,
+        source_time_price_at=post.created_at,
+        source_time_price_method='agg_trade_at_or_before_post',
+        source_to_detection_return_pct=1.010101,
+        source_to_detection_directional_return_pct=1.010101,
     )
     await store.update_signal_outcome_sample(signal_id, '1m', 102.0, 2.0, 2.0)
     await store.update_signal_outcome_sample(signal_id, '5m', 103.0, 3.0, 3.0)
@@ -100,6 +105,11 @@ async def test_signal_outcome_analytics_tracks_returns_latency_and_trade_plan(tm
     assert recent['source_leverage_max'] == 20
     assert recent['margin_mode'] == 'cross'
     assert recent['execution_status'] == 'eligible'
+    assert recent['source_time_price'] == 99.0
+    assert recent['baseline_price'] == 100.0
+    assert recent['source_time_price_method'] == 'agg_trade_at_or_before_post'
+    assert recent['source_to_detection_return_pct'] == 1.010101
+    assert recent['detection_delay_s'] == 5.0
 
 
 @pytest.mark.asyncio
@@ -162,19 +172,24 @@ async def test_low_score_signal_still_exposes_source_call_before_execution(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_outcome_tracker_refreshes_mark_price_instead_of_reusing_baseline(tmp_path, monkeypatch):
+async def test_outcome_tracker_tracks_source_time_and_refreshes_detection_horizons(tmp_path, monkeypatch):
     store = Store(str(tmp_path / 'fresh-outcomes.db'))
     await store.init()
     now = datetime.now(timezone.utc)
     post = SocialPost(
         id='post-refresh',
         username='source_a',
-        text='$BTC LONG',
-        created_at=now,
+        text='$BTC LONG NOW!',
+        created_at=now - timedelta(seconds=20),
         detected_at=now,
     )
     await store.save_post_if_new(post)
-    analysis = AIAnalysis(relevant=True, assets=['BTC'], direction='bullish')
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['BTC'],
+        direction='bullish',
+        trade_plan=TradePlanExtraction(entry_kind='market_now'),
+    )
     signal = Signal(
         post_id=post.id,
         username=post.username,
@@ -190,6 +205,14 @@ async def test_outcome_tracker_refreshes_mark_price_instead_of_reusing_baseline(
     class FakeMarket:
         def __init__(self):
             self.calls = 0
+            self.historical_calls = 0
+
+        async def historical_price(self, symbol, at):
+            self.historical_calls += 1
+            return (
+                MarketSnapshot(symbol=symbol, price=98.0, event_time=at - timedelta(milliseconds=100)),
+                'agg_trade_at_or_before_post',
+            )
 
         async def refresh_price(self, symbol):
             self.calls += 1
@@ -212,7 +235,17 @@ async def test_outcome_tracker_refreshes_mark_price_instead_of_reusing_baseline(
     await tracker.close()
 
     data = await store.analytics(window_hours=24)
+    recent = data['recent_outcomes'][0]
+
+    assert market.historical_calls == 1
     assert market.calls == 4
+    assert recent['entry_kind'] == 'market_now'
+    assert recent['source_time_price'] == 98.0
+    assert recent['baseline_price'] == 100.0
+    assert recent['source_time_price_method'] == 'agg_trade_at_or_before_post'
+    assert recent['source_to_detection_return_pct'] == pytest.approx(2.040816, abs=1e-6)
+    assert recent['source_to_detection_directional_return_pct'] == pytest.approx(2.040816, abs=1e-6)
+    assert recent['detection_delay_s'] == pytest.approx(20.0, abs=0.01)
     assert data['horizons']['30s']['avg_pct'] == 2.0
     assert data['horizons']['1m']['avg_pct'] == 3.0
     assert data['horizons']['5m']['avg_pct'] == 4.0
