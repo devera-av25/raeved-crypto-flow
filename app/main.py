@@ -50,6 +50,7 @@ if settings.threads_provider.strip().lower() == 'official':
         watchlist=settings.watchlist,
         api_base=settings.threads_api_base,
         poll_seconds=settings.threads_poll_seconds,
+        max_post_age_seconds=settings.threads_max_post_age_seconds,
     )
 else:
     social = ThreadsCliProvider(
@@ -92,7 +93,6 @@ def _base_runtime_settings() -> dict:
         'threads_watchlist': list(settings.watchlist),
         'analytics_snapshot_seconds': int(settings.analytics_snapshot_seconds),
         'entry_max_deviation_pct': float(settings.entry_max_deviation_pct),
-        'no_entry_max_age_seconds': int(settings.no_entry_max_age_seconds),
     }
 
 
@@ -100,8 +100,11 @@ runtime_values = _base_runtime_settings()
 
 
 def _apply_runtime_settings(values: dict) -> None:
+    # Ignore persisted legacy NO_ENTRY_MAX_AGE_SECONDS overrides. There is now
+    # one and only one post-age policy: THREADS_MAX_POST_AGE_SECONDS.
+    values = dict(values)
+    values.pop('no_entry_max_age_seconds', None)
     if 'threads_watchlist' in values:
-        values = dict(values)
         values['threads_watchlist'] = _normalize_watchlist(values['threads_watchlist'])
 
     runtime_values.update(values)
@@ -157,6 +160,14 @@ def _asset_symbol(asset: str) -> str | None:
     return f'{value}USDT'
 
 
+def _within_threads_age_window(post_time: datetime, now: datetime | None = None) -> bool:
+    now = now or datetime.now(timezone.utc)
+    max_age = max(0, int(runtime_values['threads_max_post_age_seconds']))
+    if max_age == 0:
+        return True
+    return (now - post_time).total_seconds() <= max_age
+
+
 async def _assess_candidate(candidate: dict, current_snapshot=None):
     signal = candidate['signal']
     post = candidate['post']
@@ -199,7 +210,6 @@ async def _assess_candidate(candidate: dict, current_snapshot=None):
         raeved_plan=raeved_plan,
         bars=bars,
         max_chase_pct=float(runtime_values['entry_max_deviation_pct']) * 100.0,
-        no_entry_max_age_seconds=int(runtime_values['no_entry_max_age_seconds']),
         now=now,
         history_truncated=history_truncated,
     )
@@ -213,8 +223,7 @@ async def _evaluate_candidate(signal_id: int) -> None:
     post = candidate['post']
     now = datetime.now(timezone.utc)
     post_time = _parse_datetime(post.created_at) or now
-    max_age = max(60, int(runtime_values['threads_max_post_age_seconds']))
-    if (now - post_time).total_seconds() > max_age:
+    if not _within_threads_age_window(post_time, now):
         active_candidates.pop(signal_id, None)
         return
 
@@ -228,7 +237,7 @@ async def _evaluate_candidate(signal_id: int) -> None:
     candidate['last_assessment'] = assessment
 
     viability = assessment.viability
-    terminal = {'invalidated', 'targets_complete', 'target_hit', 'stale_market_call', 'update_only'}
+    terminal = {'invalidated', 'targets_complete', 'target_hit', 'update_only'}
     if viability.status in terminal:
         active_candidates.pop(signal_id, None)
         return
@@ -292,6 +301,21 @@ async def _manage_paper_exits() -> None:
 
 
 async def process_post(post: SocialPost) -> None:
+    # Enforce the same freshness gate regardless of provider. CLI/official
+    # providers also pre-filter to avoid needless work, but this is authoritative
+    # for direct calls/tests and prevents stale posts from reaching DeepSeek.
+    now = datetime.now(timezone.utc)
+    post_time = _parse_datetime(post.created_at) or now
+    if not _within_threads_age_window(post_time, now):
+        log.info(
+            'Dropped post %s from @%s before analysis: age %.1fs exceeds THREADS_MAX_POST_AGE_SECONDS=%s',
+            post.id,
+            post.username,
+            max(0.0, (now - post_time).total_seconds()),
+            runtime_values['threads_max_post_age_seconds'],
+        )
+        return
+
     if not await store.save_post_if_new(post):
         return
 
@@ -579,7 +603,6 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
             raeved_plan=raeved_plan,
             bars=bars,
             max_chase_pct=float(runtime_values['entry_max_deviation_pct']) * 100.0,
-            no_entry_max_age_seconds=int(runtime_values['no_entry_max_age_seconds']),
             now=now,
             history_truncated=truncated,
         )
@@ -592,12 +615,25 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
         ) if expected_fill else None
         row['current_price'] = snapshot.price
         row['current_price_at'] = snapshot.event_time.isoformat()
-        row['viability'] = assessment.model_dump()
+        viability_payload = assessment.model_dump()
+        age_gate_ok = _within_threads_age_window(post_time, now)
+        viability_payload['age_gate_ok'] = age_gate_ok
+        viability_payload['threads_max_post_age_seconds'] = int(runtime_values['threads_max_post_age_seconds'])
+        if not age_gate_ok:
+            viability_payload['execution_ok'] = False
+            viability_payload['status'] = 'age_window_expired'
+            viability_payload['label'] = 'POST AGE WINDOW EXPIRED'
+            viability_payload['reason'] = (
+                f"Post age {viability_payload.get('post_age_seconds', 0):.1f}s exceeds "
+                f"THREADS_MAX_POST_AGE_SECONDS={runtime_values['threads_max_post_age_seconds']}. "
+                'Market viability remains research-only after the sole freshness window expires.'
+            )
+        row['viability'] = viability_payload
         row['raeved_plan'] = raeved_plan.model_dump() if raeved_plan else None
         row['execution_plan_preview'] = execution_preview.model_dump() if execution_preview else None
         if int(row.get('trades') or 0) > 0:
             row['execution_status'] = 'executed'
-        elif assessment.execution_ok and execution_preview is not None and execution_preview.valid:
+        elif age_gate_ok and assessment.execution_ok and execution_preview is not None and execution_preview.valid:
             row['execution_status'] = 'eligible'
         else:
             row['execution_status'] = 'research'
@@ -628,7 +664,7 @@ async def lifespan(app: FastAPI):
     await ai.close()
 
 
-app = FastAPI(title='Raeved Crypto Futures Flow', version='0.10.0', lifespan=lifespan)
+app = FastAPI(title='Raeved Crypto Futures Flow', version='0.11.0', lifespan=lifespan)
 
 
 @app.get('/health')
@@ -649,11 +685,13 @@ async def health() -> dict:
         'min_execution_rr': float(runtime_values['min_execution_rr']),
         'signal_threshold': float(runtime_values['min_signal_score']),
         'paper_leverage': paper.leverage,
+        'threads_max_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
+        # Compatibility display key; it mirrors the single Threads age gate.
         'research_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
         'entry_max_deviation_pct': float(runtime_values['entry_max_deviation_pct']),
-        'no_entry_max_age_seconds': int(runtime_values['no_entry_max_age_seconds']),
-        'viability_engine': 'frozen-reference-plan+fill-anchored-execution-plan+market-V',
+        'viability_engine': 'threads-age-gate+frozen-reference-plan+fill-anchored-execution-plan+market-V',
         'signal_filter': 'fresh-current-signals-only',
+        'freshness_policy': 'THREADS_MAX_POST_AGE_SECONDS-only',
         'position_attribution': 'open-signal-lots-with-execution-plans',
         'position_management': 'per-lot-tp-scaleout+sl-close',
         'active_candidates': len(active_candidates),
@@ -706,9 +744,11 @@ async def analytics(
 
 @app.get('/api/settings')
 async def get_runtime_settings_endpoint() -> dict:
+    persisted = await store.get_runtime_settings()
+    persisted.pop('no_entry_max_age_seconds', None)
     return {
         'editable': dict(runtime_values),
-        'persisted_overrides': await store.get_runtime_settings(),
+        'persisted_overrides': persisted,
         'restart_required': {
             'threads_provider': settings.threads_provider,
             'threads_cli_path': settings.threads_cli_path,
