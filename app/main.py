@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import truststore
 from fastapi import FastAPI, HTTPException, Query
@@ -12,12 +12,12 @@ from .ai import DeepSeekAnalyzer
 from .analytics import OutcomeTracker
 from .config import get_settings
 from .dashboard import dashboard_html
-from .entry import validate_entry_gate
 from .market import BinanceFuturesPriceFeed
 from .models import RuntimeSettingsUpdate, SocialPost
 from .paper import FuturesPaperExecutor, SignalEngine
 from .social import ThreadsCliProvider, ThreadsOfficialProvider
 from .store import Store
+from .viability import evaluate_signal_viability
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
@@ -112,6 +112,61 @@ def _apply_runtime_settings(values: dict) -> None:
         social.max_post_age_seconds = max(0, int(runtime_values['threads_max_post_age_seconds']))
 
 
+def _parse_datetime(value) -> datetime | None:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+async def _viability_for_signal(signal, post: SocialPost, current_price: float):
+    """Use Binance path/momentum to decide if this setup is still enterable."""
+
+    now = datetime.now(timezone.utc)
+    history_start = min(
+        _parse_datetime(post.created_at) or now,
+        now - timedelta(minutes=15),
+    )
+    bars, history_truncated = await market.mark_price_klines(
+        signal.symbol,
+        history_start,
+        now,
+    )
+
+    plan = signal.analysis.trade_plan
+    source_time_price = None
+    if plan.entry_kind == 'market_now':
+        source_snapshot, _ = await market.historical_price(signal.symbol, post.created_at)
+        if source_snapshot:
+            source_time_price = source_snapshot.price
+
+    return evaluate_signal_viability(
+        side=signal.side,
+        event_type=signal.analysis.event_type,
+        current_price=current_price,
+        post_created_at=post.created_at,
+        entry_low=plan.entry_low,
+        entry_high=plan.entry_high,
+        entry_kind=plan.entry_kind,
+        source_time_price=source_time_price,
+        targets=plan.targets,
+        stop_loss=plan.stop_loss,
+        bars=bars,
+        max_chase_pct=float(runtime_values['entry_max_deviation_pct']) * 100.0,
+        no_entry_max_age_seconds=int(runtime_values['no_entry_max_age_seconds']),
+        now=now,
+        history_truncated=history_truncated,
+    )
+
+
 async def process_post(post: SocialPost) -> None:
     if not await store.save_post_if_new(post):
         return
@@ -119,8 +174,8 @@ async def process_post(post: SocialPost) -> None:
     # Semantic relevance is intentionally decided by the LLM, not by keyword or
     # regex gates. We only poll explicitly configured sources and SQLite dedupe
     # ensures each fresh post reaches DeepSeek once. Deterministic code remains
-    # authoritative for grounding extracted facts, market existence, entry
-    # distance, scoring, risk limits and paper execution.
+    # authoritative for grounding extracted facts, Binance market truth, signal
+    # viability, risk limits and paper execution.
     ai_started_at = datetime.now(timezone.utc)
     try:
         analysis = await ai.analyze(post)
@@ -161,29 +216,18 @@ async def process_post(post: SocialPost) -> None:
         if signal.side == 'NONE':
             continue
 
-        plan = signal.analysis.trade_plan
-        entry_gate = validate_entry_gate(
-            post.text,
-            post.created_at,
-            snap.price,
-            max_entry_deviation_pct=float(runtime_values['entry_max_deviation_pct']),
-            no_entry_max_age_seconds=int(runtime_values['no_entry_max_age_seconds']),
-            semantic_entry_low=plan.entry_low,
-            semantic_entry_high=plan.entry_high,
-        )
-        if not entry_gate.passed:
-            zone = f'{entry_gate.entry_low:g}-{entry_gate.entry_high:g}' if entry_gate.has_explicit_entry else 'none'
-            distance = f'{entry_gate.distance_pct:.2f}%' if entry_gate.distance_pct is not None else 'n/a'
+        viability = await _viability_for_signal(signal, post, snap.price)
+        if not viability.execution_ok:
             log.info(
-                'FUTURES PAPER SKIP %s %s score=%s entry_gate=%s age=%.1fs entry=%s distance=%s mark=%s',
+                'FUTURES PAPER SKIP %s %s score=%s viability=%s viability_score=%s move=%s momentum=%s reason=%s',
                 signal.side,
                 signal.symbol,
                 signal.score,
-                entry_gate.reason,
-                entry_gate.post_age_seconds,
-                zone,
-                distance,
-                snap.price,
+                viability.status,
+                viability.viability_score,
+                viability.directional_move_pct,
+                viability.momentum_state,
+                viability.reason,
             )
             continue
 
@@ -192,10 +236,12 @@ async def process_post(post: SocialPost) -> None:
         if trade:
             await store.save_trade(trade)
             log.info(
-                'FUTURES PAPER %s %s score=%s leverage=%sx fill=%s',
+                'FUTURES PAPER %s %s score=%s viability=%s viability_score=%s leverage=%sx fill=%s',
                 signal.side,
                 signal.symbol,
                 signal.score,
+                viability.status,
+                viability.viability_score,
                 paper.leverage,
                 trade.fill_price,
             )
@@ -264,6 +310,74 @@ def _portfolio_payload() -> dict:
     }
 
 
+async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
+    """Attach live, side-aware viability to the newest dashboard signals.
+
+    History is fetched once per symbol (and briefly cached by the market layer),
+    then reused for every recent signal in that symbol. This keeps the dashboard
+    useful without turning a five-second refresh into dozens of Binance calls.
+    """
+
+    rows = list(data.get('recent_outcomes') or [])
+    if not rows:
+        return
+
+    now = datetime.now(timezone.utc)
+    selected = [row for row in rows[:max(1, limit)] if row.get('market_supported')]
+    starts: dict[str, datetime] = {}
+    for row in selected:
+        post_time = _parse_datetime(row.get('post_created_at') or row.get('created_at'))
+        if not post_time:
+            continue
+        wanted = min(post_time, now - timedelta(minutes=15))
+        symbol = str(row.get('symbol') or '').upper()
+        if not symbol:
+            continue
+        previous = starts.get(symbol)
+        starts[symbol] = wanted if previous is None else min(previous, wanted)
+
+    histories: dict[str, tuple[list[dict], bool]] = {}
+    semaphore = asyncio.Semaphore(6)
+
+    async def fetch_history(symbol: str, start: datetime) -> None:
+        async with semaphore:
+            histories[symbol] = await market.mark_price_klines(symbol, start, now)
+
+    await asyncio.gather(*(fetch_history(symbol, start) for symbol, start in starts.items()))
+
+    for row in selected:
+        symbol = str(row.get('symbol') or '').upper()
+        post_time = _parse_datetime(row.get('post_created_at') or row.get('created_at'))
+        snapshot = market.get(symbol)
+        if not symbol or not post_time or not snapshot:
+            continue
+        bars, truncated = histories.get(symbol, ([], False))
+        event_type = row.get('event_type') or str(row.get('reason') or 'other').split(':', 1)[0]
+        call_side = str(row.get('call_side') or '').upper()
+        viability = evaluate_signal_viability(
+            side=call_side,
+            event_type=event_type,
+            current_price=snapshot.price,
+            post_created_at=post_time,
+            entry_low=row.get('entry_low'),
+            entry_high=row.get('entry_high'),
+            entry_kind=row.get('entry_kind') or 'none',
+            source_time_price=row.get('source_time_price'),
+            targets=row.get('targets') or [],
+            stop_loss=row.get('stop_loss'),
+            bars=bars,
+            max_chase_pct=float(runtime_values['entry_max_deviation_pct']) * 100.0,
+            no_entry_max_age_seconds=int(runtime_values['no_entry_max_age_seconds']),
+            now=now,
+            history_truncated=truncated,
+        )
+        row['current_price'] = snapshot.price
+        row['current_price_at'] = snapshot.event_time.isoformat()
+        row['viability'] = viability.model_dump()
+
+    data['viability_generated_at'] = now.isoformat()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await store.init()
@@ -284,7 +398,7 @@ async def lifespan(app: FastAPI):
     await ai.close()
 
 
-app = FastAPI(title='Raeved Crypto Futures Flow', version='0.3.0', lifespan=lifespan)
+app = FastAPI(title='Raeved Crypto Futures Flow', version='0.4.0', lifespan=lifespan)
 
 
 @app.get('/health')
@@ -305,6 +419,7 @@ async def health() -> dict:
         'research_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
         'entry_max_deviation_pct': float(runtime_values['entry_max_deviation_pct']),
         'no_entry_max_age_seconds': int(runtime_values['no_entry_max_age_seconds']),
+        'viability_engine': 'side-aware-binance-path+momentum',
     }
 
 
@@ -331,6 +446,7 @@ async def analytics(
     min_score: float = Query(default=0, ge=0, le=100),
 ) -> dict:
     data = await store.analytics(window_hours=window_hours, source=source, min_score=min_score)
+    await _enrich_recent_viability(data)
     portfolio = _portfolio_payload()
     data['portfolio'] = portfolio
     data['summary'].update({
