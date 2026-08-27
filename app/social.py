@@ -29,10 +29,12 @@ class ThreadsOfficialProvider:
         watchlist: list[str],
         api_base: str = 'https://graph.threads.net',
         poll_seconds: int = 15,
+        max_post_age_seconds: int = 3600,
     ):
         self.access_token = access_token.strip()
         self.watchlist = watchlist
         self.poll_seconds = max(5, poll_seconds)
+        self.max_post_age_seconds = max(0, int(max_post_age_seconds))
         headers = {'Authorization': f'Bearer {self.access_token}'} if self.access_token else {}
         self.client = httpx.AsyncClient(
             base_url=api_base.rstrip('/'),
@@ -68,6 +70,8 @@ class ThreadsOfficialProvider:
 
         self.last_error = None
         payload = response.json()
+        now = datetime.now(timezone.utc)
+        max_age = timedelta(seconds=self.max_post_age_seconds)
 
         result: list[SocialPost] = []
         for item in payload.get('data', []):
@@ -76,6 +80,8 @@ class ThreadsOfficialProvider:
                 continue
 
             created = _parse_timestamp(item.get('timestamp'))
+            if self.max_post_age_seconds and now - created > max_age:
+                continue
             result.append(
                 SocialPost(
                     id=post_id,
