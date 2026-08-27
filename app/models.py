@@ -38,6 +38,7 @@ class TradePlanExtraction(BaseModel):
         'entry_zone',
         'buy_sell_zone',
         'side_price_shorthand',
+        'market_now',
         'trigger',
         'none',
     ] = 'none'
