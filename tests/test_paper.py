@@ -46,9 +46,26 @@ def test_high_quality_bullish_signal_opens_long():
     assert trade.notional_usdt <= 3000.01
     assert paper.portfolio.positions['BTCUSDT'] > 0
     assert paper.portfolio.avg_costs['BTCUSDT'] == trade.fill_price
-    # Futures margin is reserved, not subtracted like a spot purchase; only the
-    # simulated execution fee immediately reduces wallet balance.
+    assert len(paper.portfolio.open_lots['BTCUSDT']) == 1
+    assert paper.portfolio.open_lots['BTCUSDT'][0]['post_id'] == 'p2'
     assert paper.portfolio.cash_usdt == 100000 - trade.fee_usdt
+
+
+def test_same_direction_signal_fills_aggregate_but_keep_two_open_lots():
+    engine = SignalEngine(min_score=0)
+    analysis = AIAnalysis(relevant=True, assets=['BICO'], direction='bullish', confidence=1, impact=1, urgency=1, risk=0)
+    first = engine.build('bico-1', 'source_a', analysis)[0]
+    second = engine.build('bico-2', 'source_b', analysis)[0]
+    paper = FuturesPaperExecutor(starting_cash=100000, max_position_pct=.03, max_asset_exposure_pct=.10, fee_rate=0, slippage_rate=0)
+
+    t1 = paper.simulate(first, market_price=0.027, all_prices={'BICOUSDT': 0.027})
+    t2 = paper.simulate(second, market_price=0.028, all_prices={'BICOUSDT': 0.028})
+
+    assert t1 is not None and t2 is not None
+    assert len(paper.portfolio.positions) == 1
+    assert len(paper.portfolio.open_lots['BICOUSDT']) == 2
+    assert {lot['username'] for lot in paper.portfolio.open_lots['BICOUSDT']} == {'source_a', 'source_b'}
+    assert sum(lot['quantity'] for lot in paper.portfolio.open_lots['BICOUSDT']) == paper.portfolio.positions['BICOUSDT']
 
 
 def test_bearish_signal_can_open_short_from_flat():
@@ -65,7 +82,7 @@ def test_bearish_signal_can_open_short_from_flat():
     assert paper.portfolio.positions['ETHUSDT'] < 0
 
 
-def test_opposite_signal_reduces_existing_one_way_position():
+def test_opposite_signal_reduces_existing_one_way_position_and_open_lots():
     engine = SignalEngine(min_score=0)
     bullish = AIAnalysis(relevant=True, assets=['BTC'], direction='bullish', confidence=1, impact=1, urgency=1, risk=0)
     bearish = AIAnalysis(relevant=True, assets=['BTC'], direction='bearish', confidence=1, impact=1, urgency=1, risk=0)
@@ -76,11 +93,14 @@ def test_opposite_signal_reduces_existing_one_way_position():
     opened = paper.simulate(long_signal, market_price=100, all_prices={'BTCUSDT': 100})
     assert opened is not None
     qty_before = paper.portfolio.positions['BTCUSDT']
+    lot_qty_before = sum(lot['quantity'] for lot in paper.portfolio.open_lots['BTCUSDT'])
 
     closed = paper.simulate(short_signal, market_price=110, all_prices={'BTCUSDT': 110})
     assert closed is not None
     assert paper.portfolio.positions.get('BTCUSDT', 0) <= qty_before
     assert paper.portfolio.realized_pnl_usdt > 0
+    lot_qty_after = sum(lot['quantity'] for lot in paper.portfolio.open_lots.get('BTCUSDT', []))
+    assert lot_qty_after < lot_qty_before
 
 
 def test_asset_labels_are_normalized_and_deduplicated():
