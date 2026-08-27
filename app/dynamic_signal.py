@@ -119,12 +119,19 @@ def evaluate_dynamic_signal(
     raeved_plan: RaevedDerivedPlan | None,
     bars: list[dict] | None,
     max_chase_pct: float,
-    no_entry_max_age_seconds: int,
+    no_entry_max_age_seconds: int | None = None,
     plan_start_at=None,
     now=None,
     history_truncated: bool = False,
 ) -> DynamicSignalAssessment:
-    """Re-evaluate one fixed LLM interpretation using Binance only.
+    """Re-evaluate one accepted Threads signal using Binance only.
+
+    ``THREADS_MAX_POST_AGE_SECONDS`` is the sole age/freshness gate and is
+    enforced by ingestion/candidate lifetime. Once a post has been admitted into
+    this function, signal age does not create a second market-now/no-entry veto.
+
+    ``no_entry_max_age_seconds`` remains only as a temporary compatibility
+    keyword for older callers and is intentionally ignored.
 
     Source quality is frozen when DeepSeek interprets the post. Raeved fills any
     missing Entry/TP/SL once at detection, producing an effective plan. From then
@@ -133,13 +140,6 @@ def evaluate_dynamic_signal(
     Source-authored TPs are authoritative for lateness. Raeved-derived 1R/2R/3R
     targets remain visible for risk/research, but crossing them does not hard-cap
     V or prevent a candidate from becoming executable.
-
-    A source ``market_now`` instruction is freshness-gated at *discovery time*.
-    If Raeved discovered it within ``no_entry_max_age_seconds``, the detection
-    baseline is accepted and subsequent candidate decisions are driven by market
-    movement. We do not later turn the same accepted candidate stale simply
-    because wall-clock time passed. The wider research-window/candidate expiry
-    still limits how long it may remain active.
     """
 
     event_type = str(event_type or 'other')
@@ -173,7 +173,9 @@ def evaluate_dynamic_signal(
         stop_loss=plan.stop_loss if plan else None,
         bars=bars,
         max_chase_pct=max_chase_pct,
-        no_entry_max_age_seconds=no_entry_max_age_seconds,
+        # Compatibility with the lower-level viability API while freshness is
+        # owned exclusively by Threads ingestion/candidate lifetime.
+        no_entry_max_age_seconds=10**12,
         now=now_dt,
         history_truncated=history_truncated,
         target_hits_gate_entry=target_hits_gate_entry,
@@ -199,22 +201,6 @@ def evaluate_dynamic_signal(
             result=result,
             plan=plan,
         )
-
-    if source_entry_kind == 'market_now':
-        detection_delay_seconds = max(0.0, (plan_dt - post_dt).total_seconds())
-        if detection_delay_seconds > max(0, int(no_entry_max_age_seconds)):
-            result = replace(
-                result,
-                status='stale_market_call',
-                label='STALE · MARKET-NOW AT DETECTION',
-                execution_ok=False,
-                viability_score=10.0,
-                reason=(
-                    'The source explicitly said market/now, but Raeved discovered '
-                    f'the post {detection_delay_seconds:.1f}s later, outside the '
-                    'allowed immediate-entry freshness window.'
-                ),
-            )
 
     return _assessment(
         source_score=source_score,
