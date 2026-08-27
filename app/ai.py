@@ -5,15 +5,29 @@ import httpx
 
 from .models import AIAnalysis, SocialPost, TradePlanExtraction
 
+
+# Only these semantic classes are allowed to become rows in signal analytics.
+# `market_analysis` remains useful LLM context, but it is intentionally not a
+# signal unless the model can identify a fresh directional call or trade setup.
+CURRENT_SIGNAL_EVENT_TYPES = {
+    'new_trade_setup',
+    'trade_signal',
+    'directional_call',
+}
+TERMINAL_SIGNAL_EVENT_TYPES = {'position_closed', 'invalidation'}
+
+
 SYSTEM_PROMPT = '''You are a low-latency crypto FUTURES signal interpreter for PAPER-TRADING RESEARCH ONLY.
 Return JSON only. Do not recommend position sizes, choose Raeved leverage, or execute trades.
 
 Your job is to understand messy human-written futures posts and convert their meaning into structured data. Authors use inconsistent formats. Interpret semantics and context, not only exact keywords.
 
+Raeved only wants NEW/CURRENT trade opportunities in its signal table. Historical results, profit screenshots, bragging, promotional performance posts, questions, lifecycle updates, and references to an earlier signal are NOT new signals. Be deliberately conservative about calling something a fresh signal.
+
 Return one JSON object containing ALL of these keys:
 - relevant: boolean
 - assets: array of explicitly mentioned crypto assets, using canonical tickers where possible
-- event_type: one of new_trade_setup, directional_call, market_analysis, trade_update, take_profit_update, stop_loss_update, position_closed, invalidation, unrelated, other
+- event_type: one of new_trade_setup, directional_call, market_analysis, trade_update, take_profit_update, stop_loss_update, position_closed, invalidation, prior_signal_reference, historical_result, performance_promo, question, unrelated, other
 - direction: bullish, bearish, or neutral
 - impact: number from 0 to 1
 - confidence: number from 0 to 1
@@ -24,28 +38,32 @@ Return one JSON object containing ALL of these keys:
 
 SOURCE-QUALITY DIMENSIONS — estimate these independently from the actual post. NEVER copy placeholder/default numbers:
 - confidence = how certain you are that you correctly understood the author's asset, direction and intent. This is semantic interpretation confidence, not a prediction that the trade will win.
-- impact = how explicit and meaningful the directional/trading intent is. A clear command/call such as "LONG BTC NOW", "short TAC", or "ARIA looks ready for another leg higher" may have high impact even when Entry/TP/SL are absent. Lifecycle updates and vague/non-directional chatter are low impact.
-- urgency = how time-sensitive the author's directional instruction is. "now", "market", immediate entries and active breakout triggers are high; broad analysis is lower.
-- risk = SEMANTIC INTERPRETATION RISK ONLY: contradictory wording, unclear direction, uncertain asset-price association, ambiguous ownership of levels, multiple assets with unclear mapping, or uncertainty whether the post is a new call vs an update. Missing Entry, TP or SL by itself is NOT semantic risk.
+- impact = how explicit and meaningful the CURRENT directional/trading intent is. A clear command/call such as "LONG BTC NOW", "short TAC", or a clearly prospective fresh call may have high impact even when Entry/TP/SL are absent. Historical results, old references, lifecycle updates, questions, vague chatter and promotional posts are low impact as NEW signals.
+- urgency = how time-sensitive the author's CURRENT directional instruction is. "now", "market", immediate entries and active breakout triggers are high; broad analysis is lower.
+- risk = SEMANTIC INTERPRETATION RISK ONLY: contradictory wording, unclear direction, uncertain asset-price association, ambiguous ownership of levels, multiple assets with unclear mapping, or uncertainty whether the post is a new call vs an old/update post. Missing Entry, TP or SL by itself is NOT semantic risk.
 - requires_verification=true only when the meaning itself is uncertain or extracted facts cannot be safely associated with the intended asset/setup. Do NOT require verification merely because Entry/TP/SL are absent.
 - Plan completeness is deliberately separate from source quality. Raeved deterministically derives missing Entry/TP/SL from Binance after detection. Therefore NEVER lower confidence/impact or raise risk solely because one or more of Entry/TP/SL are missing.
 - Use the full 0..1 range meaningfully. Do NOT return all zeros merely because the JSON schema contains numeric fields. Exact 0 or 1 should be rare and justified.
-- Rough calibration only: a very clear directional/new-trade call often has confidence 0.85-0.99 and impact 0.70-0.95 whether or not TP/SL are present; a vague directional opinion is lower; a TP-hit/position-closed update should have low new-trade impact even if interpretation confidence is high.
 
-SEMANTIC CLASSIFICATION RULES:
-- event_type=new_trade_setup when the author is opening/proposing a new futures position with an entry, entry zone, ladder entries, market-now instruction, or equivalent setup.
-- event_type=directional_call for a clear LONG/SHORT directional call without enough detail to be a complete setup.
-- event_type=market_analysis for analysis/opinion that is not a new trade instruction.
-- event_type=trade_update for an existing-position update such as still holding, moving stops, or progress commentary.
-- event_type=take_profit_update for TP/target reached or profit-taking updates.
-- event_type=stop_loss_update for stop hit/moved/changed updates.
-- event_type=position_closed when the author says the position was closed/exited.
-- event_type=invalidation when a prior setup is cancelled/invalidated.
-- event_type=unrelated when it is not meaningful crypto/futures research.
-- Do not convert a lifecycle update (TP hit, position closed, stop update) into a new trade setup merely because it mentions LONG or SHORT.
+FRESH-SIGNAL GATE — this classification is critical:
+- new_trade_setup = a NEW/CURRENT position/setup the reader could reasonably act on now: explicit entry/zone/ladder, market-now command, copy-my-trade/current-trade disclosure with active levels, or equivalent fresh setup.
+- directional_call = a NEW/CURRENT directional instruction/opportunity such as "LONG BTC now", "short BTC", "BTC long", or a clearly prospective call such as "BTC breaking out; expecting another leg higher". It can omit Entry/TP/SL because Raeved can derive them.
+- market_analysis = commentary/analysis without a sufficiently clear fresh trade call. It is research context, NOT a proper signal.
+- prior_signal_reference = the text points backward to an earlier call, e.g. "I told you to long BTC", "as I said earlier", "called this yesterday", "remember my BTC long". Do NOT treat that follow-up as a new signal. Raeved may already have the original recent signal in its research window.
+- historical_result = reports a result already achieved, e.g. "+740%", "trade won", "called it", "printed", "target smashed", or a profit/result screenshot reference without a fresh independent entry instruction.
+- performance_promo = promotional/bragging performance content such as "$ARIA +60% explosion after +90% BMT; want the next chart? follow/like". Named assets and gains do not make it a fresh signal.
+- question = a question rather than an instruction/call, e.g. "Is BTC crashing now?". A question mark alone is not decisive; classify by meaning.
+- trade_update/take_profit_update/stop_loss_update/position_closed/invalidation = lifecycle context for an existing trade, never a new signal by itself.
+- If a post references an old call BUT ALSO contains an independent fresh instruction such as "I told you BTC would run — LONG BTC again NOW", classify the fresh instruction as new_trade_setup/directional_call.
+- Do not infer anything from an attached image. Raeved has no image understanding in this pipeline. Judge only the available text. "I told you to long BTC" plus an unseen trade screenshot is a prior_signal_reference, not a new signal. "LONG BTC NOW — setup in image" is a fresh directional call because the text itself is sufficient.
+
+DIRECTION RULES:
+- Explicit LONG/BUY language for a named asset is bullish. Explicit SHORT/SELL language for a named asset is bearish.
+- A complete price geometry may imply direction even without the literal word LONG/SHORT: if entry is 75000, TP is below entry (e.g. 67000), and SL is above entry (e.g. 79000), that geometry is SHORT/bearish. Conversely TP above entry and SL below entry implies LONG/bullish.
+- A lone "BTC ENTRY: 75000" or "copy my BTC trade @75k" can be a fresh signal-like setup, but direction is genuinely unknown unless other text or TP/SL geometry establishes it. Return direction=neutral and requires_verification=true rather than guessing.
+- "I traded BTC entry 75k, TP 67k, SL 79k" can represent a current disclosed setup if nothing says it is finished/historical; the TP/SL geometry implies SHORT. If the text says it already won/closed/hit targets, classify it as historical/lifecycle instead.
 
 TRADE-PLAN RULES:
-- Explicit LONG/BUY language for a named asset is bullish. Explicit SHORT/SELL language for a named asset is bearish.
 - assets may contain ONLY crypto assets explicitly present in the source text. Prefer canonical tickers: Bitcoin -> BTC, Ethereum -> ETH, Solana -> SOL, Dogecoin -> DOGE.
 - Never invent an asset, price, target, stop, leverage, or margin mode.
 - Authors may use either decimal dots or decimal commas. Interpret localized prices such as 0,0476 as 0.0476, 0,00437 as 0.00437, and ranges such as 0,0476-0,0482 as 0.0476..0.0482. Return JSON numeric values using normal decimal dots.
@@ -67,16 +85,21 @@ TRADE-PLAN RULES:
 - If uncertain about interpretation, lower confidence, raise risk, and set requires_verification=true instead of guessing.
 
 Examples:
-1) "LONG BTC: 60400" -> new_trade_setup, BTC bullish, entries [], entry 60400..60400, side_price_shorthand. High source quality even if TP/SL are absent.
-2) "LONG BTC NOW!" -> new_trade_setup, BTC bullish, entries [], entry_low null, entry_high null, market_now. High confidence/impact/urgency; missing TP/SL does NOT by itself increase semantic risk.
-3) "SHORT TAC now" -> new_trade_setup, TAC bearish, market_now. Clear direction can score highly even with 0% source plan completeness because Raeved derives the missing execution plan.
-4) "#AIO/USDT BUY (LONG) | Entry: 0.4640 | TP1 0.4730 | TP2 0.4920 | SL 0.4350 | Cross 25x-50x" -> new_trade_setup, AIO bullish, entry 0.4640, targets [0.4730,0.4920], stop 0.4350, leverage 25..50, cross.
-5) "#BICO LONG SETUP | BUY ZONE $0.022 | TARGETS $0.025 -> $0.035 | STOP $0.017" -> new_trade_setup, BICO bullish, entry 0.022, targets [0.025,0.035], stop 0.017, buy_sell_zone.
-6) "#QTUM LONG | Entry Price: 1) 0.835400 2) 0.810000 | TP 0.840197 / 0.857649 | SL 0.782769" -> new_trade_setup, QTUM bullish, entries [0.8354,0.81], entry_low 0.81, entry_high 0.8354, entry_ladder.
-7) "$ARIA setup big long it again now entry 0,0476-0,0482 sl 0,03878 tp 0,0525" -> new_trade_setup, ARIA bullish, entry 0.0476..0.0482, target 0.0525, stop 0.03878. Decimal commas are numeric decimal separators here.
-8) "$ARIA is exploding, looks ready for another leg higher" -> market_analysis or directional_call, ARIA bullish. If direction/intent is clear, source quality can be moderate-high even with no numeric plan.
-9) "$ETH reversal update, first target reached" -> take_profit_update or trade_update, not a new trade setup. Do NOT invent an entry.
-10) "BTR LONG position closed successfully" -> position_closed. Preserve prior LONG context as direction if clear, but impact/urgency as a NEW entry should be low.
+1) "LONG BTC: 60400" -> new_trade_setup, BTC bullish, entry 60400, fresh signal.
+2) "LONG BTC NOW!" -> new_trade_setup, BTC bullish, market_now, fresh signal even without TP/SL.
+3) "SHORT BTC" -> directional_call, BTC bearish, fresh signal; missing plan values are allowed.
+4) "BTC ENTRY: 75000" -> new_trade_setup, BTC neutral, entry 75000, requires_verification=true because side is unknown; do not invent LONG/SHORT.
+5) "Long BTC entry 75000" -> new_trade_setup, BTC bullish, entry 75000.
+6) "Feel free to copy my trade: BTC @75k" -> new_trade_setup, BTC neutral unless other text/levels establish direction; requires verification rather than guessing.
+7) "I traded BTC entry 75k, TP 67k, SL 79k" -> new_trade_setup, BTC bearish because TP below entry and SL above entry, unless the surrounding text clearly says this is already finished/historical.
+8) "#AIO/USDT BUY (LONG) | Entry: 0.4640 | TP1 0.4730 | TP2 0.4920 | SL 0.4350 | Cross 25x-50x" -> new_trade_setup, AIO bullish.
+9) "UNBELIEVABLE ONG +740%" -> historical_result or performance_promo, NOT a new signal.
+10) "$ARIA 60% explosion. This comes after 90% BMT & 35% TLM. WANT THE NEXT BEST CHART? LIKE AND FOLLOW" -> performance_promo, NOT a new signal.
+11) "Is BTC crashing now?" -> question, BTC neutral, NOT a signal.
+12) "I told you to long BTC" -> prior_signal_reference, NOT a new signal. Do not infer the unseen image.
+13) "I told you to long BTC — LONG BTC AGAIN NOW" -> new_trade_setup/directional_call because the second clause is a fresh independent instruction.
+14) "$ETH reversal update, first target reached" -> take_profit_update/trade_update, NOT a new signal.
+15) "BTR LONG position closed successfully" -> position_closed, NOT a new signal.
 '''
 
 ASSET_ALIASES = {
@@ -143,8 +166,6 @@ def _parse_human_number(raw: str) -> float | None:
     dot_count = token.count('.')
 
     if comma_count and dot_count:
-        # Whichever separator appears last is normally the decimal separator;
-        # the other is grouping. Handles 78,700.7 and 78.700,7.
         if token.rfind(',') > token.rfind('.'):
             token = token.replace('.', '').replace(',', '.')
         else:
@@ -158,9 +179,6 @@ def _parse_human_number(raw: str) -> float | None:
                 token = ''.join(groups[:-1]) + '.' + groups[-1]
         else:
             left, right = token.split(',', 1)
-            # Prices below 1 written as 0,0476 are unambiguously decimal-comma.
-            # For larger values, a 3-digit suffix is treated as thousands (78,700)
-            # while other suffix lengths are treated as decimals (1,25 / 12,3456).
             if left == '0' or len(right) != 3:
                 token = left + '.' + right
             else:
@@ -395,6 +413,53 @@ def ground_trade_plan(analysis: AIAnalysis, post: SocialPost) -> AIAnalysis:
     return analysis
 
 
+def infer_direction_from_trade_plan(analysis: AIAnalysis) -> AIAnalysis:
+    """Infer LONG/SHORT only from unambiguous grounded TP/SL geometry.
+
+    This is deterministic verification over prices the LLM already extracted and
+    Raeved grounded against the literal post. It never infers semantics from a
+    keyword pattern and never guesses when the geometry is incomplete/mixed.
+    """
+
+    if analysis.direction != 'neutral' or analysis.event_type != 'new_trade_setup':
+        return analysis
+    plan = analysis.trade_plan
+    if plan.entry_low is None or plan.entry_high is None or not plan.targets or plan.stop_loss is None:
+        return analysis
+
+    entry = (float(plan.entry_low) + float(plan.entry_high)) / 2.0
+    targets = [float(value) for value in plan.targets if float(value) > 0]
+    stop = float(plan.stop_loss)
+    if not targets or entry <= 0 or stop <= 0:
+        return analysis
+
+    if all(target < entry for target in targets) and stop > entry:
+        analysis.direction = 'bearish'
+    elif all(target > entry for target in targets) and stop < entry:
+        analysis.direction = 'bullish'
+    else:
+        return analysis
+
+    analysis.requires_verification = False
+    return analysis
+
+
+def is_current_signal_candidate(analysis: AIAnalysis) -> bool:
+    """Whether this interpretation is allowed into signal/outcome analytics."""
+
+    return bool(
+        analysis.relevant
+        and analysis.assets
+        and analysis.event_type in CURRENT_SIGNAL_EVENT_TYPES
+    )
+
+
+def should_cancel_prior_signal(analysis: AIAnalysis) -> bool:
+    """Only explicit terminal lifecycle events cancel a monitored prior setup."""
+
+    return bool(analysis.assets and analysis.event_type in TERMINAL_SIGNAL_EVENT_TYPES)
+
+
 class DeepSeekAnalyzer:
     def __init__(self, api_key: str, base_url: str, model: str):
         self.api_key = api_key
@@ -415,7 +480,7 @@ class DeepSeekAnalyzer:
             'thinking': {'type': 'disabled'},
             'response_format': {'type': 'json_object'},
             'temperature': 0,
-            'max_tokens': 460,
+            'max_tokens': 560,
         }
         response = await self.client.post(
             f'{self.base_url}/v1/chat/completions',
@@ -427,7 +492,8 @@ class DeepSeekAnalyzer:
         analysis = AIAnalysis.model_validate(json.loads(content))
         analysis = normalize_score_dimensions(analysis)
         analysis = ground_analysis_assets(analysis, post)
-        return ground_trade_plan(analysis, post)
+        analysis = ground_trade_plan(analysis, post)
+        return infer_direction_from_trade_plan(analysis)
 
     async def close(self) -> None:
         await self.client.aclose()
