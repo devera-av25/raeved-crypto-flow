@@ -31,9 +31,6 @@ class TradePlanExtraction(BaseModel):
     before anything can become a paper execution.
     """
 
-    # ``entries`` preserves discrete scale-in/ladder prices exactly as authored.
-    # entry_low/high remain the normalized envelope used by deterministic
-    # viability calculations and backwards-compatible consumers.
     entries: list[float] = Field(default_factory=list)
     entry_low: float | None = Field(default=None, gt=0)
     entry_high: float | None = Field(default=None, gt=0)
@@ -91,14 +88,33 @@ class PaperTrade(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
 
 
+class PaperExit(BaseModel):
+    """A TP/SL reduction of one signal-attributed paper lot."""
+
+    id: str
+    parent_trade_id: str
+    signal_post_id: str
+    username: str
+    symbol: str
+    position_side: Literal['LONG', 'SHORT']
+    quantity: float
+    trigger_type: Literal['TP', 'SL']
+    trigger_index: int | None = None
+    trigger_price: float
+    fill_price: float
+    fee_usdt: float
+    realized_pnl_usdt: float
+    created_at: datetime = Field(default_factory=utc_now)
+
+
 class RuntimeSettingsUpdate(BaseModel):
     """Settings that are safe to update while the paper-only app is running."""
 
-    # Semantic interpretation floor. Missing Entry/TP/SL should not by itself
-    # drive this score down because Raeved can build a deterministic fallback plan.
     min_source_score: float | None = Field(default=None, ge=0, le=100)
-    # Backwards-compatible name for the dynamic viability threshold.
+    # Backwards-compatible name for the dynamic market-viability threshold.
     min_signal_score: float | None = Field(default=None, ge=0, le=100)
+    # Minimum reward:risk to the first remaining TP after the actual paper fill.
+    min_execution_rr: float | None = Field(default=None, ge=0, le=10)
     max_position_pct: float | None = Field(default=None, gt=0, le=0.50)
     max_asset_exposure_pct: float | None = Field(default=None, gt=0, le=1.0)
     paper_fee_rate: float | None = Field(default=None, ge=0, le=0.05)
