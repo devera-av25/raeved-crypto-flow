@@ -51,7 +51,7 @@ def test_high_quality_bullish_signal_opens_long():
     assert paper.portfolio.cash_usdt == 100000 - trade.fee_usdt
 
 
-def test_same_direction_signal_fills_aggregate_but_keep_two_open_lots():
+def test_same_direction_signals_keep_two_independent_open_trades():
     engine = SignalEngine(min_score=0)
     analysis = AIAnalysis(relevant=True, assets=['BICO'], direction='bullish', confidence=1, impact=1, urgency=1, risk=0)
     first = engine.build('bico-1', 'source_a', analysis)[0]
@@ -62,10 +62,12 @@ def test_same_direction_signal_fills_aggregate_but_keep_two_open_lots():
     t2 = paper.simulate(second, market_price=0.028, all_prices={'BICOUSDT': 0.028})
 
     assert t1 is not None and t2 is not None
-    assert len(paper.portfolio.positions) == 1
-    assert len(paper.portfolio.open_lots['BICOUSDT']) == 2
-    assert {lot['username'] for lot in paper.portfolio.open_lots['BICOUSDT']} == {'source_a', 'source_b'}
-    assert sum(lot['quantity'] for lot in paper.portfolio.open_lots['BICOUSDT']) == paper.portfolio.positions['BICOUSDT']
+    lots = paper.portfolio.open_lots['BICOUSDT']
+    assert len(lots) == 2
+    assert {lot['trade_id'] for lot in lots} == {t1.id, t2.id}
+    assert {lot['username'] for lot in lots} == {'source_a', 'source_b'}
+    assert all(lot['side'] == 'LONG' for lot in lots)
+    assert sum(lot['quantity'] for lot in lots) == paper.portfolio.positions['BICOUSDT']
 
 
 def test_bearish_signal_can_open_short_from_flat():
@@ -82,25 +84,26 @@ def test_bearish_signal_can_open_short_from_flat():
     assert paper.portfolio.positions['ETHUSDT'] < 0
 
 
-def test_opposite_signal_reduces_existing_one_way_position_and_open_lots():
+def test_opposite_signal_opens_independent_hedge_trade_instead_of_closing_existing_trade():
     engine = SignalEngine(min_score=0)
-    bullish = AIAnalysis(relevant=True, assets=['BTC'], direction='bullish', confidence=1, impact=1, urgency=1, risk=0)
-    bearish = AIAnalysis(relevant=True, assets=['BTC'], direction='bearish', confidence=1, impact=1, urgency=1, risk=0)
-    long_signal = engine.build('p-long', 'source', bullish)[0]
-    short_signal = engine.build('p-short', 'source', bearish)[0]
+    bullish = AIAnalysis(relevant=True, assets=['ARIA'], direction='bullish', confidence=1, impact=1, urgency=1, risk=0)
+    bearish = AIAnalysis(relevant=True, assets=['ARIA'], direction='bearish', confidence=1, impact=1, urgency=1, risk=0)
+    long_signal = engine.build('aria-long', 'source_long', bullish)[0]
+    short_signal = engine.build('aria-short', 'source_short', bearish)[0]
     paper = FuturesPaperExecutor(starting_cash=10000, max_position_pct=.10, max_asset_exposure_pct=.50, fee_rate=0, slippage_rate=0)
 
-    opened = paper.simulate(long_signal, market_price=100, all_prices={'BTCUSDT': 100})
-    assert opened is not None
-    qty_before = paper.portfolio.positions['BTCUSDT']
-    lot_qty_before = sum(lot['quantity'] for lot in paper.portfolio.open_lots['BTCUSDT'])
+    long_trade = paper.simulate(long_signal, market_price=0.04, all_prices={'ARIAUSDT': 0.04})
+    short_trade = paper.simulate(short_signal, market_price=0.041, all_prices={'ARIAUSDT': 0.041})
 
-    closed = paper.simulate(short_signal, market_price=110, all_prices={'BTCUSDT': 110})
-    assert closed is not None
-    assert paper.portfolio.positions.get('BTCUSDT', 0) <= qty_before
-    assert paper.portfolio.realized_pnl_usdt > 0
-    lot_qty_after = sum(lot['quantity'] for lot in paper.portfolio.open_lots.get('BTCUSDT', []))
-    assert lot_qty_after < lot_qty_before
+    assert long_trade is not None and short_trade is not None
+    lots = paper.portfolio.open_lots['ARIAUSDT']
+    assert len(lots) == 2
+    assert {lot['side'] for lot in lots} == {'LONG', 'SHORT'}
+    assert {lot['trade_id'] for lot in lots} == {long_trade.id, short_trade.id}
+    assert paper.portfolio.realized_pnl_usdt == 0
+    # Gross exposure counts both independent trades even though net exposure may be small.
+    assert paper.portfolio.gross_notional({'ARIAUSDT': 0.041}) > abs(paper.portfolio.net_notional({'ARIAUSDT': 0.041}))
+    assert paper.portfolio.used_margin({'ARIAUSDT': 0.041}) > 0
 
 
 def test_asset_labels_are_normalized_and_deduplicated():
