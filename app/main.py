@@ -20,6 +20,7 @@ from .market import BinanceFuturesPriceFeed
 from .models import RuntimeSettingsUpdate, SocialPost
 from .paper import FuturesPaperExecutor, SignalEngine
 from .social import ThreadsCliProvider, ThreadsOfficialProvider
+from .source_performance import evaluate_source_pre_detection
 from .store import Store
 from .viability import LIFECYCLE_TYPES
 from .viability_ui import viability_ui_injection
@@ -100,8 +101,6 @@ runtime_values = _base_runtime_settings()
 
 
 def _apply_runtime_settings(values: dict) -> None:
-    # Ignore persisted legacy NO_ENTRY_MAX_AGE_SECONDS overrides. There is now
-    # one and only one post-age policy: THREADS_MAX_POST_AGE_SECONDS.
     values = dict(values)
     values.pop('no_entry_max_age_seconds', None)
     if 'threads_watchlist' in values:
@@ -185,7 +184,7 @@ async def _assess_candidate(candidate: dict, current_snapshot=None):
     )
     bars, history_truncated = await market.mark_price_klines(signal.symbol, history_start, now)
     source_plan = signal.analysis.trade_plan
-    raeved_plan = derive_raeved_plan(
+    source_reference_plan = derive_raeved_plan(
         side=side,
         baseline_price=candidate['baseline_price'],
         baseline_at=baseline_at,
@@ -196,7 +195,23 @@ async def _assess_candidate(candidate: dict, current_snapshot=None):
         targets=source_plan.targets,
         stop_loss=source_plan.stop_loss,
     )
-    return evaluate_dynamic_signal(
+
+    if candidate.get('source_pre_detection') is None:
+        candidate['source_pre_detection'] = evaluate_source_pre_detection(
+            side=side,
+            post_created_at=post.created_at,
+            seen_at=baseline_at,
+            post_price=candidate.get('source_time_price'),
+            seen_price=candidate['baseline_price'],
+            entry_low=source_plan.entry_low,
+            entry_high=source_plan.entry_high,
+            entry_kind=source_plan.entry_kind,
+            targets=source_plan.targets,
+            stop_loss=source_plan.stop_loss,
+            bars=bars,
+        )
+
+    assessment = evaluate_dynamic_signal(
         source_score=signal.score,
         source_score_floor=float(runtime_values['min_source_score']),
         viability_threshold=float(runtime_values['min_signal_score']),
@@ -207,12 +222,14 @@ async def _assess_candidate(candidate: dict, current_snapshot=None):
         plan_start_at=baseline_at,
         source_time_price=candidate.get('source_time_price'),
         source_entry_kind=source_plan.entry_kind,
-        raeved_plan=raeved_plan,
+        raeved_plan=source_reference_plan,
         bars=bars,
         max_chase_pct=float(runtime_values['entry_max_deviation_pct']) * 100.0,
         now=now,
         history_truncated=history_truncated,
     )
+    candidate['adaptive_plan'] = assessment.raeved_plan
+    return assessment
 
 
 async def _evaluate_candidate(signal_id: int) -> None:
@@ -237,7 +254,7 @@ async def _evaluate_candidate(signal_id: int) -> None:
     candidate['last_assessment'] = assessment
 
     viability = assessment.viability
-    terminal = {'invalidated', 'targets_complete', 'target_hit', 'update_only'}
+    terminal = {'update_only'}
     if viability.status in terminal:
         active_candidates.pop(signal_id, None)
         return
@@ -245,9 +262,6 @@ async def _evaluate_candidate(signal_id: int) -> None:
     if not assessment.execution_ok:
         return
 
-    # V is based on the frozen detection/reference plan. Only after V authorizes
-    # an entry do we create the actual-fill management plan. Source-authored TP/SL
-    # stay absolute; Raeved-derived values re-anchor once to the expected fill.
     expected_fill = paper.expected_fill_price(candidate['call_side'], snapshot.price)
     execution_plan = build_execution_plan(
         assessment.raeved_plan,
@@ -269,13 +283,13 @@ async def _evaluate_candidate(signal_id: int) -> None:
     candidate['executed'] = True
     active_candidates.pop(signal_id, None)
     log.info(
-        'FUTURES PAPER %s %s source_quality=%s market_V=%s fill=%s exec_RR=%s TP_origin=%s SL_origin=%s',
+        'FUTURES PAPER %s %s source_quality=%s market_V=%s fill=%s weighted_RR=%s TP_origin=%s SL_origin=%s',
         candidate['call_side'],
         signal.symbol,
         signal.score,
         viability.viability_score,
         trade.fill_price,
-        execution_plan.first_target_rr,
+        execution_plan.weighted_target_rr,
         execution_plan.targets_origin,
         execution_plan.stop_origin,
     )
@@ -301,9 +315,6 @@ async def _manage_paper_exits() -> None:
 
 
 async def process_post(post: SocialPost) -> None:
-    # Enforce the same freshness gate regardless of provider. CLI/official
-    # providers also pre-filter to avoid needless work, but this is authoritative
-    # for direct calls/tests and prevents stale posts from reaching DeepSeek.
     now = datetime.now(timezone.utc)
     post_time = _parse_datetime(post.created_at) or now
     if not _within_threads_age_window(post_time, now):
@@ -402,6 +413,8 @@ async def process_post(post: SocialPost) -> None:
             'baseline_price': snap.price,
             'baseline_at': price_ready_at or datetime.now(timezone.utc),
             'source_time_price': source_time_price,
+            'source_pre_detection': None,
+            'adaptive_plan': None,
             'executed': False,
         }
         await _evaluate_candidate(signal_id)
@@ -578,7 +591,7 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
         event_type = row.get('event_type') or str(row.get('reason') or 'other').split(':', 1)[0]
         call_side = str(row.get('call_side') or '').upper()
         source_entry_kind = row.get('entry_kind') or 'none'
-        raeved_plan = derive_raeved_plan(
+        source_reference_plan = derive_raeved_plan(
             side=call_side,
             baseline_price=float(baseline_price),
             baseline_at=baseline_at,
@@ -588,6 +601,19 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
             entry_kind=source_entry_kind,
             targets=row.get('targets') or [],
             stop_loss=row.get('stop_loss'),
+        )
+        source_performance = evaluate_source_pre_detection(
+            side=call_side,
+            post_created_at=post_time,
+            seen_at=baseline_at,
+            post_price=row.get('source_time_price'),
+            seen_price=float(baseline_price),
+            entry_low=row.get('entry_low'),
+            entry_high=row.get('entry_high'),
+            entry_kind=source_entry_kind,
+            targets=row.get('targets') or [],
+            stop_loss=row.get('stop_loss'),
+            bars=bars,
         )
         assessment = evaluate_dynamic_signal(
             source_score=float(row.get('score') or 0),
@@ -600,21 +626,28 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
             plan_start_at=baseline_at,
             source_time_price=row.get('source_time_price'),
             source_entry_kind=source_entry_kind,
-            raeved_plan=raeved_plan,
+            raeved_plan=source_reference_plan,
             bars=bars,
             max_chase_pct=float(runtime_values['entry_max_deviation_pct']) * 100.0,
             now=now,
             history_truncated=truncated,
         )
+        adaptive_plan = assessment.raeved_plan
         expected_fill = paper.expected_fill_price(call_side, snapshot.price) if call_side in {'LONG', 'SHORT'} else None
         execution_preview = build_execution_plan(
-            raeved_plan,
+            adaptive_plan,
             side=call_side,
             fill_price=expected_fill,
             minimum_rr=float(runtime_values['min_execution_rr']),
-        ) if expected_fill else None
+        ) if expected_fill and adaptive_plan else None
+
         row['current_price'] = snapshot.price
         row['current_price_at'] = snapshot.event_time.isoformat()
+        row['source_pre_detection'] = source_performance.model_dump()
+        row['source_reference_plan'] = source_reference_plan.model_dump() if source_reference_plan else None
+        row['adaptive_plan'] = adaptive_plan.model_dump() if adaptive_plan else None
+        row['raeved_plan'] = row['adaptive_plan']
+
         viability_payload = assessment.model_dump()
         age_gate_ok = _within_threads_age_window(post_time, now)
         viability_payload['age_gate_ok'] = age_gate_ok
@@ -629,7 +662,6 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
                 'Market viability remains research-only after the sole freshness window expires.'
             )
         row['viability'] = viability_payload
-        row['raeved_plan'] = raeved_plan.model_dump() if raeved_plan else None
         row['execution_plan_preview'] = execution_preview.model_dump() if execution_preview else None
         if int(row.get('trades') or 0) > 0:
             row['execution_status'] = 'executed'
@@ -664,7 +696,7 @@ async def lifespan(app: FastAPI):
     await ai.close()
 
 
-app = FastAPI(title='Raeved Crypto Futures Flow', version='0.11.0', lifespan=lifespan)
+app = FastAPI(title='Raeved Crypto Futures Flow', version='0.12.0', lifespan=lifespan)
 
 
 @app.get('/health')
@@ -686,16 +718,15 @@ async def health() -> dict:
         'signal_threshold': float(runtime_values['min_signal_score']),
         'paper_leverage': paper.leverage,
         'threads_max_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
-        # Compatibility display key; it mirrors the single Threads age gate.
         'research_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
         'entry_max_deviation_pct': float(runtime_values['entry_max_deviation_pct']),
-        'viability_engine': 'threads-age-gate+frozen-reference-plan+fill-anchored-execution-plan+market-V',
+        'viability_engine': 'threads-age-gate+source-pre-detection+adaptive-market-plan+fill-frozen-execution+market-V',
         'signal_filter': 'fresh-current-signals-only',
         'freshness_policy': 'THREADS_MAX_POST_AGE_SECONDS-only',
         'position_attribution': 'open-signal-lots-with-execution-plans',
         'position_management': 'per-lot-tp-scaleout+sl-close',
         'active_candidates': len(active_candidates),
-        'derived_plan_policy': 'detection-baseline+pre-detection-ATR',
+        'adaptive_plan_policy': 'current-binance-price+1m-ATR+recent-structure+1R/2R/3R',
     }
 
 
