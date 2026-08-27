@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     threads_provider: str = 'cli'
     threads_cli_path: str = 'th'
     threads_fetch_limit: int = 10
+    # Sole post-age freshness policy. 3600 is intentionally permissive for
+    # development; deployment can lower this (for example to 300 seconds).
     threads_max_post_age_seconds: int = 3600
     threads_access_token: str = ''
     threads_api_base: str = 'https://graph.threads.net'
@@ -30,8 +32,7 @@ class Settings(BaseSettings):
     min_source_score: float = 50.0
     # Keep the legacy name as the dynamic market-viability threshold.
     min_signal_score: float = 75.0
-    # Final execution check after slippage/re-anchoring. Source TP/SL remain
-    # absolute; Raeved-derived TP/SL move to the actual fill.
+    # Final paper-execution check after slippage/re-anchoring.
     min_execution_rr: float = 1.0
     max_daily_loss_pct: float = 0.02
     paper_fee_rate: float = 0.001
@@ -39,7 +40,9 @@ class Settings(BaseSettings):
     paper_leverage: float = 1.0
 
     entry_max_deviation_pct: float = 0.03
-    no_entry_max_age_seconds: int = 300
+    # Deprecated compatibility field. It is not intended to be an independent
+    # execution-age policy and will be removed after old callers are migrated.
+    no_entry_max_age_seconds: int = 3600
 
     binance_futures_ws_base: str = 'wss://fstream.binance.com/ws'
     binance_futures_rest_base: str = 'https://fapi.binance.com'
