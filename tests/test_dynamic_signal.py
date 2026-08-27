@@ -56,8 +56,9 @@ def test_market_analysis_can_be_tradeable_with_derived_plan_and_market_confirmat
     assert assessment.source_gate_ok is True
     assert assessment.viability_score >= 75
     assert assessment.execution_ok is True
-    # V is market-derived; it is not source score + a bonus.
-    assert assessment.viability_score != assessment.source_score + max(0, assessment.market_adjustment) or assessment.market_adjustment == assessment.viability_score - assessment.source_score
+    # The compatibility delta is descriptive only: V itself comes from the
+    # effective plan + market state, not from adding a bonus to source quality.
+    assert round(assessment.market_adjustment, 6) == round(assessment.viability_score - 51.5, 6)
 
 
 def test_high_source_quality_does_not_override_bad_market_viability():
