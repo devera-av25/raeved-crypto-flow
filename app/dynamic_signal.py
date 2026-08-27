@@ -2,6 +2,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
+from .adaptive_plan import derive_adaptive_plan
 from .derived_plan import RaevedDerivedPlan
 from .viability import LIFECYCLE_TYPES, SignalViability, evaluate_signal_viability
 
@@ -42,14 +43,8 @@ class DynamicSignalAssessment:
         payload['market_adjustment'] = round(float(self.market_adjustment), 2)
         payload['market_delta_vs_source'] = round(float(self.market_adjustment), 2)
         payload['raeved_plan'] = self.raeved_plan.model_dump() if self.raeved_plan else None
-        payload['target_basis'] = (
-            'source'
-            if self.raeved_plan and self.raeved_plan.targets_origin == 'source'
-            else 'raeved-derived'
-        )
-        payload['derived_targets_advisory'] = bool(
-            self.raeved_plan and self.raeved_plan.targets_origin != 'source'
-        )
+        payload['target_basis'] = 'raeved-adaptive' if self.raeved_plan else 'unavailable'
+        payload['derived_targets_advisory'] = bool(self.raeved_plan)
         return payload
 
 
@@ -125,36 +120,39 @@ def evaluate_dynamic_signal(
 ) -> DynamicSignalAssessment:
     """Re-evaluate one accepted Threads signal using Binance only.
 
-    ``THREADS_MAX_POST_AGE_SECONDS`` is the sole age/freshness gate and is
-    enforced by ingestion/candidate lifetime. Once a post has been admitted into
-    this function, signal age does not create another market-now/no-entry veto.
+    The source remains an attribution/context signal, not an immutable copy-trade
+    order. While unfilled, Raeved constructs a fresh adaptive Entry/TP/SL plan from
+    the current Binance price, ATR and recent structure. That adaptive plan may move
+    on every evaluation. Only the final execution plan is frozen at the actual fill.
 
-    Source quality is frozen when DeepSeek interprets the post. Raeved fills any
-    missing Entry/TP/SL once at detection, producing an effective plan. From then
-    on V is calculated entirely from that effective plan and Binance movement.
-
-    Source-authored TPs are authoritative for lateness. Raeved-derived 1R/2R/3R
-    targets remain visible for risk/research, but crossing them does not hard-cap
-    V or prevent a candidate from becoming executable.
+    ``THREADS_MAX_POST_AGE_SECONDS`` remains the sole freshness/lifetime gate and is
+    enforced outside this function.
     """
 
     event_type = str(event_type or 'other')
     normalized_event = 'new_trade_setup' if event_type in CANDIDATE_EVENT_TYPES else event_type
-    plan = raeved_plan
     now_dt = _utc(now or datetime.now(timezone.utc))
-    post_dt = _utc(post_created_at)
-    inferred_plan_start = plan_start_at or (plan.plan_created_at if plan else None) or post_dt
-    plan_dt = _utc(inferred_plan_start)
+    source_reference = raeved_plan
 
-    fully_source_authored = bool(
-        plan
-        and plan.entry_origin == 'source'
-        and plan.targets_origin == 'source'
-        and plan.stop_origin == 'source'
-    )
-    path_start = post_dt if fully_source_authored else plan_dt
-    path_source_price = source_time_price if fully_source_authored else None
-    target_hits_gate_entry = bool(plan and plan.targets_origin == 'source')
+    adaptive_plan = None
+    if current_price is not None and float(current_price) > 0 and source_reference is not None:
+        adaptive_plan = derive_adaptive_plan(
+            side=side,
+            current_price=float(current_price),
+            now=now_dt,
+            bars=list(bars or []),
+            source_entry_low=source_reference.entry_low if source_reference.entry_origin == 'source' else None,
+            source_entry_high=source_reference.entry_high if source_reference.entry_origin == 'source' else None,
+            source_entry_kind=source_entry_kind,
+            source_targets=(source_reference.targets if source_reference.targets_origin == 'source' else []),
+            source_stop_loss=(source_reference.stop_loss if source_reference.stop_origin == 'source' else None),
+        )
+
+    plan = adaptive_plan or source_reference
+    # Adaptive TP/SL did not exist historically, so do not back-test those live
+    # levels against bars before the instant they were created. Momentum still uses
+    # the supplied historical bars and remains the primary live market confirmation.
+    path_start = now_dt if adaptive_plan else _utc(plan_start_at or post_created_at)
 
     result = evaluate_signal_viability(
         side=side,
@@ -164,14 +162,14 @@ def evaluate_dynamic_signal(
         entry_low=plan.entry_low if plan else None,
         entry_high=plan.entry_high if plan else None,
         entry_kind='explicit_entry' if plan else 'none',
-        source_time_price=path_source_price,
+        source_time_price=None,
         targets=plan.targets if plan else [],
         stop_loss=plan.stop_loss if plan else None,
         bars=bars,
         max_chase_pct=max_chase_pct,
         now=now_dt,
         history_truncated=history_truncated,
-        target_hits_gate_entry=target_hits_gate_entry,
+        target_hits_gate_entry=False,
     )
 
     if event_type in LIFECYCLE_TYPES or event_type not in CANDIDATE_EVENT_TYPES:
@@ -186,13 +184,6 @@ def evaluate_dynamic_signal(
                 if event_type in LIFECYCLE_TYPES
                 else f'{event_type.replace("_", " ")} is not a fresh directional signal class.'
             ),
-        )
-        return _assessment(
-            source_score=source_score,
-            source_score_floor=source_score_floor,
-            viability_threshold=viability_threshold,
-            result=result,
-            plan=plan,
         )
 
     return _assessment(
