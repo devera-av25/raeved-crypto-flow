@@ -165,30 +165,33 @@ def test_lifecycle_update_never_becomes_candidate_even_with_high_source_score():
     assert assessment.viability_score == 0
 
 
-def test_market_now_is_stale_when_discovered_after_freshness_window():
+def test_market_now_has_no_secondary_age_veto_after_threads_admission():
     now = datetime(2026, 8, 27, 12, 20, tzinfo=timezone.utc)
     post_at = now - timedelta(minutes=10)
     baseline_at = now - timedelta(minutes=2)
+    bars = [
+        _bar(now - timedelta(minutes=5), 99.7, 100.0, 99.6, 99.9),
+        _bar(now - timedelta(minutes=1), 100.0, 100.3, 99.9, 100.2),
+    ]
     plan = derive_raeved_plan(
-        side='LONG', baseline_price=100, baseline_at=baseline_at, bars=[],
+        side='LONG', baseline_price=100, baseline_at=baseline_at, bars=bars,
         entry_low=None, entry_high=None, entry_kind='market_now', targets=[], stop_loss=None,
     )
 
     assessment = evaluate_dynamic_signal(
         source_score=90, source_score_floor=50, viability_threshold=75,
-        event_type='new_trade_setup', side='LONG', current_price=100.5,
+        event_type='new_trade_setup', side='LONG', current_price=100.4,
         post_created_at=post_at, plan_start_at=baseline_at,
         source_time_price=99.8, source_entry_kind='market_now', raeved_plan=plan,
-        bars=[], max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
+        bars=bars, max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
     )
 
-    assert assessment.viability.status == 'stale_market_call'
-    assert assessment.viability.label == 'STALE · MARKET-NOW AT DETECTION'
-    assert assessment.execution_ok is False
-    assert assessment.viability_score == 10
+    assert assessment.viability.status != 'stale_market_call'
+    assert assessment.viability_score >= 75
+    assert assessment.execution_ok is True
 
 
-def test_market_now_detected_fresh_does_not_expire_just_because_time_passes():
+def test_market_now_does_not_expire_just_because_time_passes():
     now = datetime(2026, 8, 27, 12, 20, tzinfo=timezone.utc)
     post_at = now - timedelta(minutes=10)
     baseline_at = post_at + timedelta(minutes=2)
