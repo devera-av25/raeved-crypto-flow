@@ -26,8 +26,7 @@ def test_long_signal_marks_extended_move_as_too_late():
         side='LONG', event_type='new_trade_setup', current_price=105,
         post_created_at=post, entry_low=100, entry_high=100,
         entry_kind='explicit_entry', source_time_price=100, targets=[110],
-        stop_loss=95, bars=bars, max_chase_pct=3,
-        no_entry_max_age_seconds=300, now=now,
+        stop_loss=95, bars=bars, max_chase_pct=3, now=now,
     )
 
     assert result.status == 'too_late'
@@ -48,8 +47,7 @@ def test_long_below_entry_can_be_better_price_when_momentum_recovers():
         side='LONG', event_type='new_trade_setup', current_price=97.2,
         post_created_at=post, entry_low=100, entry_high=100,
         entry_kind='explicit_entry', source_time_price=100, targets=[110],
-        stop_loss=95, bars=bars, max_chase_pct=3,
-        no_entry_max_age_seconds=300, now=now,
+        stop_loss=95, bars=bars, max_chase_pct=3, now=now,
     )
 
     assert result.directional_move_pct < 0
@@ -70,8 +68,7 @@ def test_long_signal_is_invalidated_when_stop_was_touched_even_if_price_recovere
         side='LONG', event_type='new_trade_setup', current_price=102,
         post_created_at=post, entry_low=100, entry_high=100,
         entry_kind='explicit_entry', source_time_price=100, targets=[110],
-        stop_loss=95, bars=bars, max_chase_pct=3,
-        no_entry_max_age_seconds=300, now=now,
+        stop_loss=95, bars=bars, max_chase_pct=3, now=now,
     )
 
     assert result.stop_loss_touched is True
@@ -91,8 +88,7 @@ def test_long_signal_is_late_when_tp1_was_already_hit():
         side='LONG', event_type='new_trade_setup', current_price=104,
         post_created_at=post, entry_low=100, entry_high=100,
         entry_kind='explicit_entry', source_time_price=100, targets=[110, 120],
-        stop_loss=95, bars=bars, max_chase_pct=5,
-        no_entry_max_age_seconds=300, now=now,
+        stop_loss=95, bars=bars, max_chase_pct=5, now=now,
     )
 
     assert result.tp_hit_count == 1
@@ -113,8 +109,7 @@ def test_derived_tp_hit_is_advisory_and_does_not_block_market_confirmation():
         post_created_at=post, entry_low=100, entry_high=100,
         entry_kind='explicit_entry', source_time_price=None,
         targets=[100.75, 101.5, 102.25], stop_loss=99.25, bars=bars,
-        max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
-        target_hits_gate_entry=False,
+        max_chase_pct=3, now=now, target_hits_gate_entry=False,
     )
 
     assert result.tp_hit_count >= 1
@@ -136,8 +131,7 @@ def test_short_signal_uses_reversed_direction_for_entry_move():
         side='SHORT', event_type='new_trade_setup', current_price=97,
         post_created_at=post, entry_low=100, entry_high=100,
         entry_kind='explicit_entry', source_time_price=100, targets=[95, 90],
-        stop_loss=105, bars=bars, max_chase_pct=5,
-        no_entry_max_age_seconds=300, now=now,
+        stop_loss=105, bars=bars, max_chase_pct=5, now=now,
     )
 
     assert result.directional_move_pct == 3.0
@@ -157,8 +151,7 @@ def test_short_above_entry_with_downward_recovery_can_be_better_price():
         side='SHORT', event_type='new_trade_setup', current_price=102.8,
         post_created_at=post, entry_low=100, entry_high=100,
         entry_kind='explicit_entry', source_time_price=100, targets=[95],
-        stop_loss=105, bars=bars, max_chase_pct=3,
-        no_entry_max_age_seconds=300, now=now,
+        stop_loss=105, bars=bars, max_chase_pct=3, now=now,
     )
 
     assert result.directional_move_pct < 0
@@ -173,22 +166,20 @@ def test_position_closed_update_never_becomes_new_entry():
         side='LONG', event_type='position_closed', current_price=101,
         post_created_at=now - timedelta(seconds=20), entry_low=None,
         entry_high=None, entry_kind='none', source_time_price=100, targets=[],
-        stop_loss=None, bars=[], max_chase_pct=3,
-        no_entry_max_age_seconds=300, now=now,
+        stop_loss=None, bars=[], max_chase_pct=3, now=now,
     )
 
     assert result.status == 'update_only'
     assert result.execution_ok is False
 
 
-def test_fresh_market_now_uses_source_time_price_as_reference():
+def test_market_now_uses_source_time_price_as_reference():
     now = datetime(2026, 8, 27, 12, 20, tzinfo=timezone.utc)
     result = evaluate_signal_viability(
         side='LONG', event_type='new_trade_setup', current_price=100.5,
         post_created_at=now - timedelta(seconds=30), entry_low=None,
         entry_high=None, entry_kind='market_now', source_time_price=100,
-        targets=[], stop_loss=None, bars=[], max_chase_pct=3,
-        no_entry_max_age_seconds=300, now=now,
+        targets=[], stop_loss=None, bars=[], max_chase_pct=3, now=now,
     )
 
     assert result.entry_reference_price == 100
@@ -197,15 +188,15 @@ def test_fresh_market_now_uses_source_time_price_as_reference():
     assert result.execution_ok is True
 
 
-def test_old_market_now_call_is_stale_even_if_price_returns_near_post_price():
+def test_market_now_age_is_informational_not_a_second_execution_veto():
     now = datetime(2026, 8, 27, 12, 20, tzinfo=timezone.utc)
     result = evaluate_signal_viability(
         side='LONG', event_type='new_trade_setup', current_price=100.2,
         post_created_at=now - timedelta(minutes=30), entry_low=None,
         entry_high=None, entry_kind='market_now', source_time_price=100,
-        targets=[], stop_loss=None, bars=[], max_chase_pct=3,
-        no_entry_max_age_seconds=300, now=now,
+        targets=[], stop_loss=None, bars=[], max_chase_pct=3, now=now,
     )
 
-    assert result.status == 'stale_market_call'
-    assert result.execution_ok is False
+    assert result.post_age_seconds == 1800
+    assert result.status == 'moving_as_expected'
+    assert result.status != 'stale_market_call'
