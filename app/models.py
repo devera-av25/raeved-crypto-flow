@@ -31,11 +31,16 @@ class TradePlanExtraction(BaseModel):
     before anything can become a paper execution.
     """
 
+    # ``entries`` preserves discrete scale-in/ladder prices exactly as authored.
+    # entry_low/high remain the normalized envelope used by deterministic
+    # viability calculations and backwards-compatible consumers.
+    entries: list[float] = Field(default_factory=list)
     entry_low: float | None = Field(default=None, gt=0)
     entry_high: float | None = Field(default=None, gt=0)
     entry_kind: Literal[
         'explicit_entry',
         'entry_zone',
+        'entry_ladder',
         'buy_sell_zone',
         'side_price_shorthand',
         'market_now',
