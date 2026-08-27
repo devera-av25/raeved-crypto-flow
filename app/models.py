@@ -113,7 +113,7 @@ class RuntimeSettingsUpdate(BaseModel):
     min_source_score: float | None = Field(default=None, ge=0, le=100)
     # Backwards-compatible name for the dynamic market-viability threshold.
     min_signal_score: float | None = Field(default=None, ge=0, le=100)
-    # Minimum reward:risk to the first remaining TP after the actual paper fill.
+    # Minimum weighted reward:risk across the TP scale-out plan at actual fill.
     min_execution_rr: float | None = Field(default=None, ge=0, le=10)
     max_position_pct: float | None = Field(default=None, gt=0, le=0.50)
     max_asset_exposure_pct: float | None = Field(default=None, gt=0, le=1.0)
