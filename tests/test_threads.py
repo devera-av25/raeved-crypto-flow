@@ -54,6 +54,39 @@ async def test_threads_profile_posts_are_normalized():
 
 
 @pytest.mark.asyncio
+async def test_threads_official_provider_applies_max_post_age_gate():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                'data': [
+                    {
+                        'id': 'very-old',
+                        'username': 'example',
+                        'text': 'LONG BTC NOW',
+                        'timestamp': '2000-01-01T00:00:00Z',
+                        'permalink': 'https://www.threads.net/@example/post/old',
+                    }
+                ]
+            },
+        )
+
+    provider = ThreadsOfficialProvider('token', ['example'], max_post_age_seconds=300)
+    await provider.client.aclose()
+    provider.client = httpx.AsyncClient(
+        base_url='https://graph.threads.net',
+        headers={'Authorization': 'Bearer token'},
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        posts = await provider.fetch_recent('example')
+    finally:
+        await provider.close()
+
+    assert posts == []
+
+
+@pytest.mark.asyncio
 async def test_threads_provider_without_token_returns_no_posts():
     provider = ThreadsOfficialProvider('', ['example'])
     try:
