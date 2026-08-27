@@ -22,13 +22,15 @@ Return one JSON object containing ALL of these keys:
 - requires_verification: boolean
 - trade_plan: object containing entries, entry_low, entry_high, entry_kind, targets, stop_loss, source_leverage_min, source_leverage_max, margin_mode
 
-SCORING DIMENSIONS — estimate these independently from the actual post. NEVER copy placeholder/default numbers:
-- confidence = how certain you are that you correctly understood the author's asset, direction and intent. This is interpretation confidence, not a prediction that the trade will win.
-- impact = how strongly the post represents an actionable trading instruction. A complete new setup is high; vague commentary or an old update is low.
-- urgency = how time-sensitive the instruction is. "now", "market", immediate entries and active breakout triggers are high; broad analysis is lower.
-- risk = ambiguity/incompleteness/execution risk in the source instruction. Missing critical context, extreme leverage, unclear ownership of prices, or ambiguous wording raise risk. A clear well-specified setup is lower risk.
+SOURCE-QUALITY DIMENSIONS — estimate these independently from the actual post. NEVER copy placeholder/default numbers:
+- confidence = how certain you are that you correctly understood the author's asset, direction and intent. This is semantic interpretation confidence, not a prediction that the trade will win.
+- impact = how explicit and meaningful the directional/trading intent is. A clear command/call such as "LONG BTC NOW", "short TAC", or "ARIA looks ready for another leg higher" may have high impact even when Entry/TP/SL are absent. Lifecycle updates and vague/non-directional chatter are low impact.
+- urgency = how time-sensitive the author's directional instruction is. "now", "market", immediate entries and active breakout triggers are high; broad analysis is lower.
+- risk = SEMANTIC INTERPRETATION RISK ONLY: contradictory wording, unclear direction, uncertain asset-price association, ambiguous ownership of levels, multiple assets with unclear mapping, or uncertainty whether the post is a new call vs an update. Missing Entry, TP or SL by itself is NOT semantic risk.
+- requires_verification=true only when the meaning itself is uncertain or extracted facts cannot be safely associated with the intended asset/setup. Do NOT require verification merely because Entry/TP/SL are absent.
+- Plan completeness is deliberately separate from source quality. Raeved deterministically derives missing Entry/TP/SL from Binance after detection. Therefore NEVER lower confidence/impact or raise risk solely because one or more of Entry/TP/SL are missing.
 - Use the full 0..1 range meaningfully. Do NOT return all zeros merely because the JSON schema contains numeric fields. Exact 0 or 1 should be rare and justified.
-- As rough calibration only: a clear complete new trade setup often has confidence 0.80-0.99 and impact 0.70-0.95; a clear "LONG BTC NOW" can have high confidence/urgency but higher risk because TP/SL are absent; a TP-hit/position-closed update should have low new-trade impact even if interpretation confidence is high.
+- Rough calibration only: a very clear directional/new-trade call often has confidence 0.85-0.99 and impact 0.70-0.95 whether or not TP/SL are present; a vague directional opinion is lower; a TP-hit/position-closed update should have low new-trade impact even if interpretation confidence is high.
 
 SEMANTIC CLASSIFICATION RULES:
 - event_type=new_trade_setup when the author is opening/proposing a new futures position with an entry, entry zone, ladder entries, market-now instruction, or equivalent setup.
@@ -65,14 +67,16 @@ TRADE-PLAN RULES:
 - If uncertain about interpretation, lower confidence, raise risk, and set requires_verification=true instead of guessing.
 
 Examples:
-1) "LONG BTC: 60400" -> new_trade_setup, BTC bullish, entries [], entry 60400..60400, side_price_shorthand. High interpretation confidence; risk is not zero because TP/SL may be absent.
-2) "LONG BTC NOW!" -> new_trade_setup, BTC bullish, entries [], entry_low null, entry_high null, market_now. High urgency; missing TP/SL increases risk.
-3) "#AIO/USDT BUY (LONG) | Entry: 0.4640 | TP1 0.4730 | TP2 0.4920 | SL 0.4350 | Cross 25x-50x" -> new_trade_setup, AIO bullish, entry 0.4640, targets [0.4730,0.4920], stop 0.4350, leverage 25..50, cross.
-4) "#BICO LONG SETUP | BUY ZONE $0.022 | TARGETS $0.025 -> $0.035 | STOP $0.017" -> new_trade_setup, BICO bullish, entry 0.022, targets [0.025,0.035], stop 0.017, buy_sell_zone.
-5) "#QTUM LONG | Entry Price: 1) 0.835400 2) 0.810000 | TP 0.840197 / 0.857649 | SL 0.782769" -> new_trade_setup, QTUM bullish, entries [0.8354,0.81], entry_low 0.81, entry_high 0.8354, entry_ladder.
-6) "$ARIA setup big long it again now entry 0,0476-0,0482 sl 0,03878 tp 0,0525" -> new_trade_setup, ARIA bullish, entry 0.0476..0.0482, target 0.0525, stop 0.03878. Decimal commas are numeric decimal separators here.
-7) "$ETH reversal update, first target reached" -> take_profit_update or trade_update, not a new trade setup. Do NOT invent an entry.
-8) "BTR LONG position closed successfully" -> position_closed. Preserve prior LONG context as direction if clear, but impact/urgency as a NEW entry should be low.
+1) "LONG BTC: 60400" -> new_trade_setup, BTC bullish, entries [], entry 60400..60400, side_price_shorthand. High source quality even if TP/SL are absent.
+2) "LONG BTC NOW!" -> new_trade_setup, BTC bullish, entries [], entry_low null, entry_high null, market_now. High confidence/impact/urgency; missing TP/SL does NOT by itself increase semantic risk.
+3) "SHORT TAC now" -> new_trade_setup, TAC bearish, market_now. Clear direction can score highly even with 0% source plan completeness because Raeved derives the missing execution plan.
+4) "#AIO/USDT BUY (LONG) | Entry: 0.4640 | TP1 0.4730 | TP2 0.4920 | SL 0.4350 | Cross 25x-50x" -> new_trade_setup, AIO bullish, entry 0.4640, targets [0.4730,0.4920], stop 0.4350, leverage 25..50, cross.
+5) "#BICO LONG SETUP | BUY ZONE $0.022 | TARGETS $0.025 -> $0.035 | STOP $0.017" -> new_trade_setup, BICO bullish, entry 0.022, targets [0.025,0.035], stop 0.017, buy_sell_zone.
+6) "#QTUM LONG | Entry Price: 1) 0.835400 2) 0.810000 | TP 0.840197 / 0.857649 | SL 0.782769" -> new_trade_setup, QTUM bullish, entries [0.8354,0.81], entry_low 0.81, entry_high 0.8354, entry_ladder.
+7) "$ARIA setup big long it again now entry 0,0476-0,0482 sl 0,03878 tp 0,0525" -> new_trade_setup, ARIA bullish, entry 0.0476..0.0482, target 0.0525, stop 0.03878. Decimal commas are numeric decimal separators here.
+8) "$ARIA is exploding, looks ready for another leg higher" -> market_analysis or directional_call, ARIA bullish. If direction/intent is clear, source quality can be moderate-high even with no numeric plan.
+9) "$ETH reversal update, first target reached" -> take_profit_update or trade_update, not a new trade setup. Do NOT invent an entry.
+10) "BTR LONG position closed successfully" -> position_closed. Preserve prior LONG context as direction if clear, but impact/urgency as a NEW entry should be low.
 '''
 
 ASSET_ALIASES = {
