@@ -8,11 +8,9 @@ from .derived_plan import RaevedDerivedPlan
 class PaperExecutionPlan:
     """Per-fill management plan created only when Raeved actually enters.
 
-    The detection-time RaevedDerivedPlan remains frozen for viability/research.
-    This execution plan is anchored exactly once to the simulated fill:
-    - source-authored TP/SL prices remain absolute,
-    - Raeved-derived TP/SL values are re-anchored to the actual fill,
-    - mixed plans preserve source fields and recalculate only derived fields.
+    The detection/source plan remains frozen for research. The adaptive Raeved
+    plan may move while unfilled; this execution plan is anchored exactly once to
+    the simulated fill and then becomes immutable position-management state.
     """
 
     entry_price: float
@@ -25,6 +23,7 @@ class PaperExecutionPlan:
     risk_distance: float
     risk_distance_pct: float
     first_target_rr: float | None
+    weighted_target_rr: float | None
     minimum_rr: float
     valid: bool
     reason: str
@@ -38,6 +37,10 @@ def _ordered_targets(side: str, values: list[float]) -> list[float]:
     return clean if side == 'LONG' else list(reversed(clean))
 
 
+def _target_ahead(side: str, target: float, fill: float) -> bool:
+    return target > fill if side == 'LONG' else target < fill
+
+
 def build_execution_plan(
     reference_plan: RaevedDerivedPlan | None,
     *,
@@ -45,10 +48,11 @@ def build_execution_plan(
     fill_price: float,
     minimum_rr: float = 1.0,
 ) -> PaperExecutionPlan | None:
-    """Build the immutable TP/SL plan for one actual paper fill.
+    """Freeze the final TP/SL plan at one actual paper fill.
 
-    The reference plan is never mutated. A source price remains exactly where the
-    source placed it. A Raeved-derived price follows the actual executable fill.
+    Multi-target economics use the same equal target allocation that paper
+    position management uses. This avoids rejecting an otherwise attractive
+    3-TP/6-TP setup solely because TP1 is intentionally close.
     """
 
     side = str(side or '').upper()
@@ -61,8 +65,8 @@ def build_execution_plan(
     minimum_rr = max(0.0, float(minimum_rr))
     direction = 1.0 if side == 'LONG' else -1.0
 
-    # Preserve a source stop exactly. Otherwise preserve the detection-time risk
-    # distance while moving the derived stop to the actual fill.
+    # Source stops are preserved only for legacy/source-based reference plans.
+    # Adaptive plans use their current risk distance and re-anchor at the fill.
     if reference_plan.stop_origin == 'source':
         stop = float(reference_plan.stop_loss)
         stop_origin = 'source'
@@ -83,9 +87,10 @@ def build_execution_plan(
             risk_distance=0.0,
             risk_distance_pct=0.0,
             first_target_rr=None,
+            weighted_target_rr=None,
             minimum_rr=minimum_rr,
             valid=False,
-            reason='The preserved source stop is no longer on the protective side of the actual fill.',
+            reason='The stop is no longer on the protective side of the actual fill.',
         )
 
     risk_distance = abs(fill - stop)
@@ -95,15 +100,10 @@ def build_execution_plan(
     if reference_plan.targets_origin == 'source':
         targets = _ordered_targets(side, list(reference_plan.targets))
         targets_origin = 'source'
-        # If the actual fill is already at/past any first authored target, the
-        # original reward geometry has already been consumed. Do not silently
-        # skip TP1 and pretend a later TP was the original opportunity.
+        # Kept for backwards compatibility with source-anchored callers. The
+        # adaptive execution path normally supplies Raeved-owned targets instead.
         first = targets[0] if targets else None
-        first_target_ahead = bool(
-            first is not None
-            and ((side == 'LONG' and first > fill) or (side == 'SHORT' and first < fill))
-        )
-        if not first_target_ahead:
+        if first is None or not _target_ahead(side, first, fill):
             return PaperExecutionPlan(
                 entry_price=round(fill, 12),
                 targets=[round(value, 12) for value in targets],
@@ -115,24 +115,53 @@ def build_execution_plan(
                 risk_distance=round(risk_distance, 12),
                 risk_distance_pct=round((risk_distance / fill) * 100.0, 6),
                 first_target_rr=0.0,
+                weighted_target_rr=0.0,
                 minimum_rr=minimum_rr,
                 valid=False,
                 reason='The actual fill is already at or beyond the first source-authored target.',
             )
     else:
+        # Raeved-owned plans preserve their risk unit but freeze fresh targets at
+        # the actual fill. This prevents pre-fill plan drift from becoming a fake
+        # historical fill while keeping the execution geometry deterministic.
         targets = [fill + direction * risk_distance * multiple for multiple in (1.0, 2.0, 3.0)]
-        targets_origin = 'derived_reanchored_to_fill'
+        targets_origin = 'adaptive_reanchored_to_fill'
 
     if not targets:
         return None
 
-    first_reward = abs(float(targets[0]) - fill)
-    first_rr = first_reward / risk_distance if risk_distance > 0 else None
-    rr_ok = first_rr is not None and first_rr + 1e-12 >= minimum_rr
+    ahead_targets = [float(target) for target in targets if _target_ahead(side, float(target), fill)]
+    if not ahead_targets:
+        return PaperExecutionPlan(
+            entry_price=round(fill, 12),
+            targets=[round(float(value), 12) for value in targets],
+            stop_loss=round(stop, 12),
+            targets_origin=targets_origin,
+            stop_origin=stop_origin,
+            reference_entry_price=round(float(reference_plan.entry_price), 12),
+            reference_risk_distance=round(float(reference_plan.risk_distance), 12),
+            risk_distance=round(risk_distance, 12),
+            risk_distance_pct=round((risk_distance / fill) * 100.0, 6),
+            first_target_rr=0.0,
+            weighted_target_rr=0.0,
+            minimum_rr=round(minimum_rr, 6),
+            valid=False,
+            reason='No remaining take-profit target is ahead of the actual fill.',
+        )
+
+    rewards = [abs(target - fill) for target in ahead_targets]
+    first_rr = rewards[0] / risk_distance
+    # Paper management scales out equally across all targets, so the expected
+    # reward unit is the equal-weight average reward distance.
+    weighted_reward = sum(rewards) / len(rewards)
+    weighted_rr = weighted_reward / risk_distance
+    rr_ok = weighted_rr + 1e-12 >= minimum_rr
     reason = (
-        f'Execution plan anchored to fill; first-target R:R {first_rr:.2f} meets minimum {minimum_rr:.2f}.'
+        f'Execution plan anchored to fill; weighted target R:R {weighted_rr:.2f} '
+        f'(TP1 {first_rr:.2f}) meets minimum {minimum_rr:.2f}.'
         if rr_ok
-        else f'First-target R:R {first_rr or 0.0:.2f} is below minimum {minimum_rr:.2f} after the actual fill.'
+        else f'Weighted target R:R {weighted_rr:.2f} (TP1 {first_rr:.2f}) is below '
+        f'minimum {minimum_rr:.2f} after the actual fill.'
     )
 
     return PaperExecutionPlan(
@@ -145,7 +174,8 @@ def build_execution_plan(
         reference_risk_distance=round(float(reference_plan.risk_distance), 12),
         risk_distance=round(risk_distance, 12),
         risk_distance_pct=round((risk_distance / fill) * 100.0, 6),
-        first_target_rr=round(first_rr, 6) if first_rr is not None else None,
+        first_target_rr=round(first_rr, 6),
+        weighted_target_rr=round(weighted_rr, 6),
         minimum_rr=round(minimum_rr, 6),
         valid=bool(rr_ok),
         reason=reason,
