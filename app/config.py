@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     min_source_score: float = 50.0
     # Keep the legacy name as the dynamic market-viability threshold.
     min_signal_score: float = 75.0
-    # Final paper-execution check after slippage/re-anchoring.
+    # Final equal-scale-out weighted R:R check after actual-fill anchoring.
     min_execution_rr: float = 1.0
     max_daily_loss_pct: float = 0.02
     paper_fee_rate: float = 0.001
