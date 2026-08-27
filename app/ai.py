@@ -46,6 +46,7 @@ TRADE-PLAN RULES:
 - Explicit LONG/BUY language for a named asset is bullish. Explicit SHORT/SELL language for a named asset is bearish.
 - assets may contain ONLY crypto assets explicitly present in the source text. Prefer canonical tickers: Bitcoin -> BTC, Ethereum -> ETH, Solana -> SOL, Dogecoin -> DOGE.
 - Never invent an asset, price, target, stop, leverage, or margin mode.
+- Authors may use either decimal dots or decimal commas. Interpret localized prices such as 0,0476 as 0.0476, 0,00437 as 0.00437, and ranges such as 0,0476-0,0482 as 0.0476..0.0482. Return JSON numeric values using normal decimal dots.
 - ``entries`` is ONLY for discrete scale-in/ladder entry prices explicitly authored by the source, for example "Entry Price: 1) 0.8354 2) 0.8100". Preserve their authored order. For such posts set entry_kind="entry_ladder", entries=[...], and set entry_low=min(entries), entry_high=max(entries).
 - For a normal single entry or continuous entry zone, leave entries=[] and use entry_low/entry_high normally.
 - A single price attached directly to a side+asset shorthand is an entry even when the word ENTRY is absent. Example: "LONG BTC: 60400" means BTC bullish with entry_low=60400, entry_high=60400, entry_kind="side_price_shorthand".
@@ -69,8 +70,9 @@ Examples:
 3) "#AIO/USDT BUY (LONG) | Entry: 0.4640 | TP1 0.4730 | TP2 0.4920 | SL 0.4350 | Cross 25x-50x" -> new_trade_setup, AIO bullish, entry 0.4640, targets [0.4730,0.4920], stop 0.4350, leverage 25..50, cross.
 4) "#BICO LONG SETUP | BUY ZONE $0.022 | TARGETS $0.025 -> $0.035 | STOP $0.017" -> new_trade_setup, BICO bullish, entry 0.022, targets [0.025,0.035], stop 0.017, buy_sell_zone.
 5) "#QTUM LONG | Entry Price: 1) 0.835400 2) 0.810000 | TP 0.840197 / 0.857649 | SL 0.782769" -> new_trade_setup, QTUM bullish, entries [0.8354,0.81], entry_low 0.81, entry_high 0.8354, entry_ladder.
-6) "$ETH reversal update, first target reached" -> take_profit_update or trade_update, not a new trade setup. Do NOT invent an entry.
-7) "BTR LONG position closed successfully" -> position_closed. Preserve prior LONG context as direction if clear, but impact/urgency as a NEW entry should be low.
+6) "$ARIA setup big long it again now entry 0,0476-0,0482 sl 0,03878 tp 0,0525" -> new_trade_setup, ARIA bullish, entry 0.0476..0.0482, target 0.0525, stop 0.03878. Decimal commas are numeric decimal separators here.
+7) "$ETH reversal update, first target reached" -> take_profit_update or trade_update, not a new trade setup. Do NOT invent an entry.
+8) "BTR LONG position closed successfully" -> position_closed. Preserve prior LONG context as direction if clear, but impact/urgency as a NEW entry should be low.
 '''
 
 ASSET_ALIASES = {
@@ -85,8 +87,11 @@ CANONICAL_ASSET_NAMES = {
     'SOLANA': 'SOL',
     'DOGECOIN': 'DOGE',
 }
-NUMBER_PATTERN = re.compile(r'(?<![A-Za-z0-9])\$?(\d+(?:\.\d+)?)(?![A-Za-z0-9])')
-LEVERAGE_PATTERN = re.compile(r'(?<![\d.])(\d+(?:\.\d+)?)\s*[xX]\b')
+# Capture one human-formatted numeric token and normalize it below. This supports
+# decimal dots, decimal commas and common thousands separators without weakening
+# the later semantic checks that decide whether a number is entry/TP/SL.
+NUMBER_PATTERN = re.compile(r'(?<![A-Za-z0-9])\$?(\d[\d.,]*)(?![A-Za-z0-9])')
+LEVERAGE_PATTERN = re.compile(r'(?<![\d.,])(\d+(?:[.,]\d+)?)\s*[xX]\b')
 ENTRY_WORDS = re.compile(r'\b(?:entry|buy\s*zone|sell\s*zone|long\s*zone|short\s*zone)\b', re.IGNORECASE)
 IMMEDIATE_ENTRY_WORDS = re.compile(r'\b(?:now|right\s+now|at\s+market|market\s+now)\b', re.IGNORECASE)
 EXCLUDE_SHORTHAND_WORDS = re.compile(r'\b(?:target|targets|tp\d*|take[-\s]?profit|stop|stoploss|stop[-\s]?loss|sl|leverage)\b', re.IGNORECASE)
@@ -123,13 +128,57 @@ def _asset_is_explicitly_mentioned(asset: str, text: str) -> bool:
     return bool(re.search(rf'(?<![A-Z0-9]){escaped}(?![A-Z0-9])', text))
 
 
+def _parse_human_number(raw: str) -> float | None:
+    """Parse decimal-dot/comma prices while preserving common thousands forms."""
+
+    token = str(raw or '').strip().replace('$', '')
+    if not token or not any(char.isdigit() for char in token):
+        return None
+
+    comma_count = token.count(',')
+    dot_count = token.count('.')
+
+    if comma_count and dot_count:
+        # Whichever separator appears last is normally the decimal separator;
+        # the other is grouping. Handles 78,700.7 and 78.700,7.
+        if token.rfind(',') > token.rfind('.'):
+            token = token.replace('.', '').replace(',', '.')
+        else:
+            token = token.replace(',', '')
+    elif comma_count:
+        if comma_count > 1:
+            groups = token.split(',')
+            if all(len(group) == 3 for group in groups[1:]):
+                token = ''.join(groups)
+            else:
+                token = ''.join(groups[:-1]) + '.' + groups[-1]
+        else:
+            left, right = token.split(',', 1)
+            # Prices below 1 written as 0,0476 are unambiguously decimal-comma.
+            # For larger values, a 3-digit suffix is treated as thousands (78,700)
+            # while other suffix lengths are treated as decimals (1,25 / 12,3456).
+            if left == '0' or len(right) != 3:
+                token = left + '.' + right
+            else:
+                token = left + right
+    elif dot_count > 1:
+        groups = token.split('.')
+        if all(len(group) == 3 for group in groups[1:]):
+            token = ''.join(groups)
+
+    try:
+        value = float(token)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
 def _all_numbers(text: str) -> list[float]:
     result = []
     for raw in NUMBER_PATTERN.findall(text):
-        try:
-            result.append(float(raw))
-        except ValueError:
-            continue
+        value = _parse_human_number(raw)
+        if value is not None:
+            result.append(value)
     return result
 
 
@@ -309,10 +358,9 @@ def ground_trade_plan(analysis: AIAnalysis, post: SocialPost) -> AIAnalysis:
 
     leverage_values = []
     for raw in LEVERAGE_PATTERN.findall(post.text):
-        try:
-            leverage_values.append(float(raw))
-        except ValueError:
-            continue
+        numeric = _parse_human_number(raw)
+        if numeric is not None:
+            leverage_values.append(numeric)
     lev_min = float(plan.source_leverage_min) if _number_present(plan.source_leverage_min, leverage_values) else None
     lev_max = float(plan.source_leverage_max) if _number_present(plan.source_leverage_max, leverage_values) else None
     if lev_min is None and lev_max is not None:
