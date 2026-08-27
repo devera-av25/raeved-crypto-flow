@@ -1,5 +1,5 @@
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 
@@ -90,8 +90,7 @@ def evaluate_source_pre_detection(
         open_time = _utc(open_time)
         close_time = _utc(close_time) if isinstance(close_time, datetime) else open_time
         minute_start = open_time.replace(second=0, microsecond=0)
-        minute_end = minute_start.replace(second=0, microsecond=0)
-        minute_end = minute_end.__class__.fromtimestamp(minute_start.timestamp() + 60, tz=timezone.utc)
+        minute_end = minute_start + timedelta(minutes=1)
         if minute_start <= post_time < minute_end:
             continue
         if open_time <= post_time or open_time > seen_time or close_time > seen_time:
@@ -106,7 +105,7 @@ def evaluate_source_pre_detection(
         usable.append({'open_time': open_time, 'high': bar_high, 'low': bar_low})
 
     usable.sort(key=lambda item: item['open_time'])
-    highs = [value for value in (post_price, seen_price) if value is not None and float(value) > 0]
+    highs = [float(value) for value in (post_price, seen_price) if value is not None and float(value) > 0]
     lows = list(highs)
     highs.extend(bar['high'] for bar in usable)
     lows.extend(bar['low'] for bar in usable)
@@ -165,7 +164,6 @@ def evaluate_source_pre_detection(
         hit_targets.update(newly_hit)
         stop_touched = stop_touched or hit_stop
 
-    # Seen price can confirm a hit even when the final partial minute is unavailable.
     if seen_price is not None and seen_price > 0:
         for target in clean_targets:
             if (side == 'LONG' and seen_price >= target) or (side == 'SHORT' and seen_price <= target):
