@@ -64,8 +64,6 @@ def _momentum_strength_bonus(result: SignalViability) -> float:
     if not weight:
         return 0.0
     directional_pct = weighted / weight
-    # +0.50% weighted directional momentum contributes +5 points. Cap the
-    # confirmation component so a pump cannot turn any low-quality post into 100.
     return min(15.0, max(0.0, directional_pct) * 10.0)
 
 
@@ -122,6 +120,7 @@ def evaluate_dynamic_signal(
     side: str,
     current_price: float | None,
     post_created_at,
+    plan_start_at,
     source_time_price: float | None,
     source_entry_kind: str,
     raeved_plan: RaevedDerivedPlan | None,
@@ -131,13 +130,13 @@ def evaluate_dynamic_signal(
     now=None,
     history_truncated: bool = False,
 ) -> DynamicSignalAssessment:
-    """Evaluate a signal without calling the LLM again.
+    """Re-score one fixed LLM interpretation from Binance market movement only.
 
-    ``source_score`` remains immutable. Market movement creates a separate
-    dynamic viability score by adding/subtracting evidence from that baseline.
-    Missing plan levels come from ``raeved_plan``; directional calls and market
-    analysis can become candidates if Binance confirms them. Lifecycle updates
-    can never become new entries.
+    The immutable source score is the baseline. Missing entry/TP/SL values are
+    supplied by ``raeved_plan``. When any of those values are Raeved-derived,
+    path-based TP/SL checks begin at detection/plan creation, never before the
+    generated levels existed. Fully source-authored plans keep source-post path
+    semantics.
     """
 
     event_type = str(event_type or 'other')
@@ -145,19 +144,26 @@ def evaluate_dynamic_signal(
     plan = raeved_plan
     now_dt = _utc(now or datetime.now(timezone.utc))
     post_dt = _utc(post_created_at)
+    plan_dt = _utc(plan_start_at or post_dt)
+
+    fully_source_authored = bool(
+        plan
+        and plan.entry_origin == 'source'
+        and plan.targets_origin == 'source'
+        and plan.stop_origin == 'source'
+    )
+    path_start = post_dt if fully_source_authored else plan_dt
+    path_source_price = source_time_price if fully_source_authored else None
 
     result = evaluate_signal_viability(
         side=side,
         event_type=normalized_event,
         current_price=current_price,
-        post_created_at=post_dt,
+        post_created_at=path_start,
         entry_low=plan.entry_low if plan else None,
         entry_high=plan.entry_high if plan else None,
-        # The effective Raeved plan is deliberately fixed at detection. We keep
-        # market-now freshness as a separate semantic rule below so viability is
-        # never recalculated from a backdated source-time fill.
         entry_kind='explicit_entry' if plan else 'none',
-        source_time_price=source_time_price,
+        source_time_price=path_source_price,
         targets=plan.targets if plan else [],
         stop_loss=plan.stop_loss if plan else None,
         bars=bars,
@@ -200,16 +206,14 @@ def evaluate_dynamic_signal(
             return DynamicSignalAssessment(float(source_score), adjustment, result, plan)
 
     score, adjustment = _dynamic_score(source_score, result, max_chase_pct)
-    state_allows = result.execution_ok
-    execution_ok = state_allows and score >= max(0.0, float(execution_threshold))
-    reason = (
-        f'{result.reason} Source score {float(source_score):.2f}; '
-        f'market adjustment {adjustment:+.2f}; dynamic viability {score:.2f}.'
-    )
+    execution_ok = result.execution_ok and score >= max(0.0, float(execution_threshold))
     result = replace(
         result,
         execution_ok=execution_ok,
         viability_score=round(score, 2),
-        reason=reason,
+        reason=(
+            f'{result.reason} Source score {float(source_score):.2f}; '
+            f'market adjustment {adjustment:+.2f}; dynamic viability {score:.2f}.'
+        ),
     )
     return DynamicSignalAssessment(float(source_score), adjustment, result, plan)
