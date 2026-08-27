@@ -33,7 +33,9 @@ market = BinanceFuturesPriceFeed(
     rest_base=settings.binance_futures_rest_base,
 )
 ai = DeepSeekAnalyzer(settings.deepseek_api_key, settings.deepseek_base_url, settings.deepseek_model)
-signals = SignalEngine(settings.min_signal_score)
+# The SignalEngine threshold is only a semantic source-quality floor. Live
+# tradeability is decided separately by deterministic market viability.
+signals = SignalEngine(settings.min_source_score)
 paper = FuturesPaperExecutor(
     settings.starting_cash_usdt,
     settings.max_position_pct,
@@ -79,6 +81,8 @@ def _normalize_watchlist(values: list[str]) -> list[str]:
 
 def _base_runtime_settings() -> dict:
     return {
+        'min_source_score': float(settings.min_source_score),
+        # Backwards-compatible name: this is the market viability threshold.
         'min_signal_score': float(settings.min_signal_score),
         'max_position_pct': float(settings.max_position_pct),
         'max_asset_exposure_pct': float(settings.max_asset_exposure_pct),
@@ -104,9 +108,7 @@ def _apply_runtime_settings(values: dict) -> None:
         values['threads_watchlist'] = _normalize_watchlist(values['threads_watchlist'])
 
     runtime_values.update(values)
-    # min_signal_score is now the dynamic execution threshold. The stored source
-    # score remains fixed; market movement may promote/demote current viability.
-    signals.min_score = float(runtime_values['min_signal_score'])
+    signals.min_score = float(runtime_values['min_source_score'])
     paper.max_position_pct = float(runtime_values['max_position_pct'])
     paper.max_asset_exposure_pct = float(runtime_values['max_asset_exposure_pct'])
     paper.fee_rate = float(runtime_values['paper_fee_rate'])
@@ -177,11 +179,13 @@ async def _assess_candidate(candidate: dict, current_snapshot=None):
     )
     return evaluate_dynamic_signal(
         source_score=signal.score,
-        execution_threshold=float(runtime_values['min_signal_score']),
+        source_score_floor=float(runtime_values['min_source_score']),
+        viability_threshold=float(runtime_values['min_signal_score']),
         event_type=signal.analysis.event_type,
         side=side,
         current_price=snapshot.price,
         post_created_at=post.created_at,
+        plan_start_at=baseline_at,
         source_time_price=candidate.get('source_time_price'),
         source_entry_kind=source_plan.entry_kind,
         raeved_plan=raeved_plan,
@@ -234,13 +238,13 @@ async def _evaluate_candidate(signal_id: int) -> None:
     candidate['executed'] = True
     active_candidates.pop(signal_id, None)
     log.info(
-        'FUTURES PAPER %s %s source_score=%s market_adjustment=%+.2f viability=%s V=%s leverage=%sx fill=%s',
+        'FUTURES PAPER %s %s source_quality=%s source_gate=%s market_V=%s viability=%s leverage=%sx fill=%s',
         candidate['call_side'],
         signal.symbol,
         signal.score,
-        assessment.market_adjustment,
-        viability.status,
+        assessment.source_gate_ok,
         viability.viability_score,
+        viability.status,
         paper.leverage,
         trade.fill_price,
     )
@@ -306,9 +310,10 @@ async def process_post(post: SocialPost) -> None:
         except Exception:
             log.debug('Source-time candidate price unavailable for %s', signal.symbol, exc_info=True)
 
-        # Every clear directional candidate is monitored, even when the immutable
-        # source score is below the execution threshold. Binance movement can
-        # later promote its separate dynamic viability score above the threshold.
+        # All clear directional candidates are monitored. A source score below the
+        # semantic floor can still be researched, but market movement cannot erase
+        # uncertainty about what the post meant. Conversely, missing Entry/TP/SL
+        # does not block the candidate because Raeved derives a complete plan.
         active_candidates[signal_id] = {
             'signal': signal,
             'post': post,
@@ -464,11 +469,13 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
         )
         assessment = evaluate_dynamic_signal(
             source_score=float(row.get('score') or 0),
-            execution_threshold=float(runtime_values['min_signal_score']),
+            source_score_floor=float(runtime_values['min_source_score']),
+            viability_threshold=float(runtime_values['min_signal_score']),
             event_type=event_type,
             side=call_side,
             current_price=snapshot.price,
             post_created_at=post_time,
+            plan_start_at=baseline_at,
             source_time_price=row.get('source_time_price'),
             source_entry_kind=source_entry_kind,
             raeved_plan=raeved_plan,
@@ -515,7 +522,7 @@ async def lifespan(app: FastAPI):
     await ai.close()
 
 
-app = FastAPI(title='Raeved Crypto Futures Flow', version='0.5.0', lifespan=lifespan)
+app = FastAPI(title='Raeved Crypto Futures Flow', version='0.6.0', lifespan=lifespan)
 
 
 @app.get('/health')
@@ -531,12 +538,15 @@ async def health() -> dict:
         'market_symbols_live': len(market.latest),
         'market_symbols_expected': len(settings.symbols),
         'market_symbols_discovered': max(0, len(market.symbols) - len(settings.symbols)),
+        'source_score_floor': float(runtime_values['min_source_score']),
+        'viability_threshold': float(runtime_values['min_signal_score']),
+        # Compatibility key for older clients; it now means viability threshold.
         'signal_threshold': float(runtime_values['min_signal_score']),
         'paper_leverage': paper.leverage,
         'research_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
         'entry_max_deviation_pct': float(runtime_values['entry_max_deviation_pct']),
         'no_entry_max_age_seconds': int(runtime_values['no_entry_max_age_seconds']),
-        'viability_engine': 'fixed-source-score+continuous-binance-adjustment',
+        'viability_engine': 'semantic-source-gate+independent-derived-plan-market-V',
         'active_candidates': len(active_candidates),
         'derived_plan_policy': 'detection-baseline+pre-detection-ATR',
     }
