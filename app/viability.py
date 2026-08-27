@@ -41,6 +41,7 @@ class SignalViability:
     momentum_state: str
     post_age_seconds: float
     history_truncated: bool = False
+    target_hits_gate_entry: bool = True
 
     def model_dump(self) -> dict[str, Any]:
         return asdict(self)
@@ -104,10 +105,6 @@ def _momentum_state(m1: float | None, m5: float | None, m15: float | None) -> st
     if not available:
         return 'unknown'
 
-    # Detect a genuine short-term turn before allowing an older 15m move to
-    # dominate the label. This is important for the "better price" question:
-    # LONG below entry can be recovering, and SHORT above entry can likewise be
-    # turning back down, even while the longer window is still adverse.
     short_supportive = m1 is not None and m5 is not None and m1 > 0.05 and m5 > 0.05
     short_opposing = m1 is not None and m5 is not None and m1 < -0.05 and m5 < -0.05
     if short_supportive and m15 is not None and m15 < -0.20:
@@ -115,7 +112,6 @@ def _momentum_state(m1: float | None, m5: float | None, m15: float | None) -> st
     if short_opposing and m15 is not None and m15 > 0.20:
         return 'weakening'
 
-    # Five- and fifteen-minute movement carry more weight than one minute noise.
     weighted = 0.0
     weight = 0.0
     for value, w in ((m1, 1.0), (m5, 2.0), (m15, 2.5)):
@@ -156,9 +152,6 @@ def _path_extremes(
         open_time = _utc(open_time)
         minute_start = open_time.replace(second=0, microsecond=0)
         minute_end = minute_start + timedelta(minutes=1)
-        # The minute containing the Threads timestamp may include a high/low
-        # that happened before the post. Ignore that bar's extremes rather than
-        # falsely claiming a TP/SL was touched after the signal.
         if minute_start <= post_time < minute_end:
             continue
         if open_time <= post_time:
@@ -193,13 +186,15 @@ def evaluate_signal_viability(
     no_entry_max_age_seconds: int,
     now: datetime | None = None,
     history_truncated: bool = False,
+    target_hits_gate_entry: bool = True,
 ) -> SignalViability:
     """Evaluate whether an already-published futures signal is useful *now*.
 
-    This is deliberately deterministic. The LLM interprets the source post;
-    Binance prices determine what happened afterward. Positive directional
-    movement always means the market moved with the signal (LONG up / SHORT
-    down), while negative movement means it moved against the signal.
+    ``target_hits_gate_entry`` distinguishes source-authored take-profit levels
+    from Raeved's synthetic 1R/2R/3R research targets. Source targets are hard
+    evidence that the original opportunity has progressed; derived targets are
+    reference/risk-management levels only and must not prevent a candidate from
+    becoming executable after the market starts confirming it.
     """
 
     now = _utc(now or datetime.now(timezone.utc))
@@ -209,6 +204,7 @@ def evaluate_signal_viability(
     event_type = str(event_type or 'other')
     targets = [float(value) for value in (targets or []) if value is not None and float(value) > 0]
     bars = list(bars or [])
+    target_hits_gate_entry = bool(target_hits_gate_entry)
 
     if side not in {'LONG', 'SHORT'} or current_price is None or float(current_price) <= 0:
         return SignalViability(
@@ -223,6 +219,7 @@ def evaluate_signal_viability(
             stop_loss_touched=False, momentum_1m_pct=None, momentum_5m_pct=None,
             momentum_15m_pct=None, momentum_state='unknown',
             post_age_seconds=round(age_seconds, 3), history_truncated=history_truncated,
+            target_hits_gate_entry=target_hits_gate_entry,
         )
 
     current_price = float(current_price)
@@ -328,17 +325,17 @@ def evaluate_signal_viability(
         status = 'invalidated'
         label = 'INVALIDATED · SL TOUCHED'
         score = 0.0
-        reason = 'The Binance path since the post crossed the source stop-loss level.'
-    elif valid_targets and tp_hit_count == len(valid_targets):
+        reason = 'The Binance path since the effective plan was established crossed its stop-loss level.'
+    elif target_hits_gate_entry and valid_targets and tp_hit_count == len(valid_targets):
         status = 'targets_complete'
         label = 'TOO LATE · TARGETS COMPLETE'
         score = 5.0
-        reason = 'All source targets were already reached after the signal.'
-    elif tp_hit_count > 0:
+        reason = 'All source-authored targets were already reached after the signal.'
+    elif target_hits_gate_entry and tp_hit_count > 0:
         status = 'target_hit'
         label = f'LATE · TP{tp_hit_count} HIT'
         score = max(10.0, 45.0 - (tp_hit_count - 1) * 10.0)
-        reason = 'At least one source take-profit target was already reached; a new entry would not reproduce the original opportunity.'
+        reason = 'At least one source-authored take-profit target was already reached; a new entry would not reproduce the original opportunity.'
     elif entry_kind == 'market_now' and age_seconds > max(0, int(no_entry_max_age_seconds)):
         status = 'stale_market_call'
         label = 'STALE · MARKET-NOW CALL'
@@ -367,19 +364,19 @@ def evaluate_signal_viability(
             status = 'entry_zone_weak'
             label = 'ENTRY ZONE · TREND AGAINST'
             score = 55.0
-            reason = 'Price is still in the source entry zone, but recent momentum is moving against the signal.'
+            reason = 'Price is still in the effective entry zone, but recent momentum is moving against the signal.'
         else:
             status = 'entry_zone'
             label = 'ENTRY ZONE · STILL FEASIBLE'
             execution_ok = True
             score = 90.0 if momentum == 'supportive' else 82.0
-            reason = 'Current price remains inside the source entry zone and the setup has not been invalidated.'
+            reason = 'Current price remains inside the effective entry zone and the setup has not been invalidated.'
     elif directional_move is not None and directional_move >= 0:
         status = 'moving_as_expected'
         label = 'STILL VIABLE · MOVING WITH SIGNAL'
         execution_ok = momentum != 'opposing'
         score = 78.0 if momentum == 'supportive' else 68.0 if execution_ok else 48.0
-        reason = f'Price is {directional_move:.2f}% beyond the entry in the intended direction but has not exceeded the chase tolerance.'
+        reason = f'Price is {directional_move:.2f}% beyond the effective entry in the intended direction but has not exceeded the chase tolerance.'
     else:
         adverse = abs(directional_move or 0.0)
         if momentum in {'supportive', 'recovering'}:
@@ -387,17 +384,17 @@ def evaluate_signal_viability(
             label = 'BETTER PRICE · RECOVERING'
             execution_ok = True
             score = max(55.0, 82.0 - adverse * 4.0)
-            reason = f'Current price is {adverse:.2f}% better than the source entry for this side and recent momentum is turning back toward the signal direction.'
+            reason = f'Current price is {adverse:.2f}% better than the effective entry for this side and recent momentum is turning back toward the signal direction.'
         elif momentum == 'opposing':
             status = 'against_signal'
             label = 'TREND AGAINST SIGNAL'
             score = max(10.0, 45.0 - adverse * 4.0)
-            reason = f'Price is {adverse:.2f}% against the source entry and recent momentum still opposes the signal.'
+            reason = f'Price is {adverse:.2f}% against the effective entry and recent momentum still opposes the signal.'
         else:
             status = 'better_price_watch'
             label = 'BETTER PRICE · WAIT FOR CONFIRMATION'
             score = max(35.0, 65.0 - adverse * 3.0)
-            reason = f'Current price is {adverse:.2f}% better than the source entry for this side, but recent momentum is mixed.'
+            reason = f'Current price is {adverse:.2f}% better than the effective entry for this side, but recent momentum is mixed.'
 
     if history_truncated and score > 0:
         score = max(0.0, score - 10.0)
@@ -430,4 +427,5 @@ def evaluate_signal_viability(
         momentum_state=momentum,
         post_age_seconds=round(age_seconds, 3),
         history_truncated=history_truncated,
+        target_hits_gate_entry=target_hits_gate_entry,
     )
