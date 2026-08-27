@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import websockets
@@ -24,6 +24,10 @@ class BinanceFuturesPriceFeed:
     mark-price kline open as a conservative fallback when no nearby trade is
     available. Historical references are research metadata; they are never
     treated as an executable fill obtained by Raeved.
+
+    Recent one-minute mark-price history is cached briefly per symbol so the
+    signal-viability layer can evaluate path, TP/SL touches and recent momentum
+    without issuing one Binance request per dashboard row every refresh.
     """
 
     def __init__(
@@ -39,6 +43,7 @@ class BinanceFuturesPriceFeed:
         self._tasks: dict[str, asyncio.Task] = {}
         self.connected_streams: set[str] = set()
         self._running = False
+        self._kline_cache: dict[str, dict] = {}
         self.client = httpx.AsyncClient(base_url=self.rest_base, timeout=5.0)
 
     def get(self, symbol: str) -> MarketSnapshot | None:
@@ -196,6 +201,104 @@ class BinanceFuturesPriceFeed:
         except (httpx.HTTPError, IndexError, TypeError, ValueError):
             log.exception('Historical Binance USD-M price lookup failed for %s', symbol.upper())
             return None, None
+
+    async def mark_price_klines(
+        self,
+        symbol: str,
+        start: datetime,
+        end: datetime | None = None,
+        *,
+        cache_ttl_seconds: float = 10.0,
+        max_history_minutes: int = 1440,
+    ) -> tuple[list[dict], bool]:
+        """Return recent one-minute USD-M mark-price bars for viability analysis.
+
+        Binance allows at most 1500 rows on this endpoint. Raeved intentionally
+        caps path reconstruction to 24 hours because the product's current
+        ingestion window is short and live viability is the primary use case.
+        ``history_truncated`` tells callers not to overstate TP/SL path certainty
+        if an older dashboard signal exceeds that reconstruction window.
+        """
+
+        now = datetime.now(timezone.utc)
+        start_dt = start if start.tzinfo else start.replace(tzinfo=timezone.utc)
+        start_dt = start_dt.astimezone(timezone.utc)
+        end_dt = end or now
+        if end_dt.tzinfo is None:
+            end_dt = end_dt.replace(tzinfo=timezone.utc)
+        end_dt = min(end_dt.astimezone(timezone.utc), now)
+        if start_dt > end_dt:
+            start_dt = end_dt
+
+        history_floor = end_dt - timedelta(minutes=max(1, min(int(max_history_minutes), 1490)))
+        history_truncated = start_dt < history_floor
+        effective_start = max(start_dt, history_floor)
+        start_ms = int(effective_start.timestamp() * 1000)
+        end_ms = int(end_dt.timestamp() * 1000)
+        key = symbol.lower()
+
+        loop = asyncio.get_running_loop()
+        cached = self._kline_cache.get(key)
+        if cached:
+            age = loop.time() - float(cached.get('fetched_at', 0.0))
+            cached_start_ms = int(cached.get('start_ms', start_ms + 1))
+            if age <= max(0.0, float(cache_ttl_seconds)) and cached_start_ms <= start_ms:
+                bars = [
+                    bar for bar in cached.get('bars', [])
+                    if isinstance(bar.get('open_time'), datetime)
+                    and bar['open_time'] >= effective_start
+                    and bar['open_time'] <= end_dt
+                ]
+                return bars, history_truncated
+
+        try:
+            response = await self.client.get(
+                '/fapi/v1/markPriceKlines',
+                params={
+                    'symbol': symbol.upper(),
+                    'interval': '1m',
+                    'startTime': start_ms,
+                    'endTime': end_ms,
+                    'limit': 1500,
+                },
+            )
+            if response.status_code in {400, 404}:
+                return [], history_truncated
+            response.raise_for_status()
+            payload = response.json()
+        except httpx.HTTPError:
+            log.exception('Recent Binance USD-M mark-price history failed for %s', symbol.upper())
+            return [], history_truncated
+
+        bars: list[dict] = []
+        if isinstance(payload, list):
+            for row in payload:
+                try:
+                    open_ms = int(row[0])
+                    open_price = float(row[1])
+                    high = float(row[2])
+                    low = float(row[3])
+                    close_price = float(row[4])
+                    close_ms = int(row[6])
+                except (IndexError, TypeError, ValueError):
+                    continue
+                if min(open_price, high, low, close_price) <= 0:
+                    continue
+                bars.append({
+                    'open_time': datetime.fromtimestamp(open_ms / 1000, tz=timezone.utc),
+                    'open': open_price,
+                    'high': high,
+                    'low': low,
+                    'close': close_price,
+                    'close_time': datetime.fromtimestamp(close_ms / 1000, tz=timezone.utc),
+                })
+
+        self._kline_cache[key] = {
+            'fetched_at': loop.time(),
+            'start_ms': start_ms,
+            'bars': bars,
+        }
+        return bars, history_truncated
 
     async def ensure_price(self, symbol: str) -> MarketSnapshot | None:
         """Resolve a USD-M contract and guarantee a reasonably fresh baseline."""
