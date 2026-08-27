@@ -172,7 +172,18 @@ def evaluate_source_pre_detection(
             stop_touched = True
 
     tp_hit_count = len(hit_targets)
-    if stop_touched and sequence_uncertain:
+    has_source_levels = bool(
+        entry_kind == 'market_now'
+        or low is not None
+        or high is not None
+        or clean_targets
+        or stop is not None
+    )
+
+    if not has_source_levels:
+        status = 'directional_only'
+        label = 'DIRECTIONAL CALL · NO SOURCE LEVELS'
+    elif stop_touched and sequence_uncertain:
         status = 'sequence_uncertain'
         label = 'TP / SL SEQUENCE UNCERTAIN'
     elif stop_touched:
