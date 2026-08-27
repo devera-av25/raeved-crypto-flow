@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -136,6 +136,53 @@ async def test_historical_price_falls_back_to_mark_kline_open():
     assert snap is not None
     assert snap.price == 99.50
     assert method == 'mark_1m_open'
+
+
+@pytest.mark.asyncio
+async def test_mark_price_klines_are_parsed_and_briefly_cached():
+    calls = 0
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(minutes=3)
+    open_ms = int(start.replace(second=0, microsecond=0).timestamp() * 1000)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        assert request.url.path == '/fapi/v1/markPriceKlines'
+        assert request.url.params['symbol'] == 'BTCUSDT'
+        assert request.url.params['interval'] == '1m'
+        assert int(request.url.params['limit']) == 1500
+        return httpx.Response(200, json=[
+            [open_ms, '100', '102', '99', '101', '0', open_ms + 59999],
+            [open_ms + 60000, '101', '103', '100', '102', '0', open_ms + 119999],
+        ])
+
+    feed = BinanceFuturesPriceFeed(
+        'wss://fstream.binance.com/ws',
+        [],
+        rest_base='https://fapi.binance.com',
+    )
+    await feed.client.aclose()
+    feed.client = httpx.AsyncClient(
+        base_url='https://fapi.binance.com',
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        bars, truncated = await feed.mark_price_klines('BTCUSDT', start, end)
+        cached, cached_truncated = await feed.mark_price_klines('BTCUSDT', start, end)
+    finally:
+        await feed.close()
+
+    assert truncated is False
+    assert cached_truncated is False
+    assert calls == 1
+    assert len(bars) == 2
+    assert bars[0]['open'] == 100
+    assert bars[0]['high'] == 102
+    assert bars[0]['low'] == 99
+    assert bars[0]['close'] == 101
+    assert cached == bars
 
 
 @pytest.mark.asyncio
