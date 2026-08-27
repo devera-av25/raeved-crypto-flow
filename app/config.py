@@ -29,6 +29,11 @@ class Settings(BaseSettings):
     # Futures margin-allocation limits. Notional exposure scales with leverage.
     max_position_pct: float = 0.03
     max_asset_exposure_pct: float = 0.10
+    # The source score is a semantic-trust floor only. It must not primarily
+    # measure whether the author supplied Entry/TP/SL; Raeved can derive those.
+    min_source_score: float = 50.0
+    # Keep the legacy setting name as the dynamic market-viability threshold so
+    # existing .env files and dashboard settings remain backwards compatible.
     min_signal_score: float = 75.0
     max_daily_loss_pct: float = 0.02
     paper_fee_rate: float = 0.001
