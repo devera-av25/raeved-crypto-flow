@@ -24,6 +24,7 @@ class RaevedDerivedPlan:
     risk_distance: float
     risk_distance_pct: float
     source_completeness_pct: float
+    plan_created_at: str | None
 
     def model_dump(self) -> dict[str, Any]:
         return asdict(self)
@@ -134,6 +135,7 @@ def derive_raeved_plan(
     if side not in {'LONG', 'SHORT'} or baseline_price is None or float(baseline_price) <= 0:
         return None
     baseline = float(baseline_price)
+    baseline_dt = _utc(baseline_at)
 
     low = float(entry_low) if entry_low is not None and float(entry_low) > 0 else None
     high = float(entry_high) if entry_high is not None and float(entry_high) > 0 else None
@@ -147,8 +149,6 @@ def derive_raeved_plan(
         entry_price = (low + high) / 2.0
         entry_origin = 'source'
     else:
-        # market_now and entirely missing entries both use the detection price for
-        # Raeved execution research; source-time price remains separately visible.
         low = high = entry_price = baseline
         entry_origin = 'detection_baseline'
 
@@ -160,7 +160,7 @@ def derive_raeved_plan(
         stop_loss=stop_loss,
     )
 
-    atr = _atr_1m(list(bars or []), baseline_at, period=atr_period)
+    atr = _atr_1m(list(bars or []), baseline_dt, period=atr_period)
     volatility_distance = (atr * max(0.1, float(atr_stop_multiple))) if atr else 0.0
     floor_distance = entry_price * max(0.0001, float(minimum_stop_pct))
     derived_risk_distance = max(volatility_distance, floor_distance)
@@ -201,4 +201,5 @@ def derive_raeved_plan(
         risk_distance=round(risk_distance, 12),
         risk_distance_pct=round((risk_distance / entry_price) * 100.0, 6),
         source_completeness_pct=completeness,
+        plan_created_at=baseline_dt.isoformat() if baseline_dt else None,
     )
