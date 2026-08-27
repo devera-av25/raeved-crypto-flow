@@ -15,6 +15,7 @@ from .config import get_settings
 from .dashboard import dashboard_html
 from .derived_plan import derive_raeved_plan
 from .dynamic_signal import CANDIDATE_EVENT_TYPES, evaluate_dynamic_signal
+from .execution_plan import build_execution_plan
 from .market import BinanceFuturesPriceFeed
 from .models import RuntimeSettingsUpdate, SocialPost
 from .paper import FuturesPaperExecutor, SignalEngine
@@ -79,6 +80,7 @@ def _base_runtime_settings() -> dict:
     return {
         'min_source_score': float(settings.min_source_score),
         'min_signal_score': float(settings.min_signal_score),
+        'min_execution_rr': float(settings.min_execution_rr),
         'max_position_pct': float(settings.max_position_pct),
         'max_asset_exposure_pct': float(settings.max_asset_exposure_pct),
         'paper_fee_rate': float(settings.paper_fee_rate),
@@ -226,7 +228,7 @@ async def _evaluate_candidate(signal_id: int) -> None:
     candidate['last_assessment'] = assessment
 
     viability = assessment.viability
-    terminal = {'invalidated', 'targets_complete', 'stale_market_call', 'update_only'}
+    terminal = {'invalidated', 'targets_complete', 'target_hit', 'stale_market_call', 'update_only'}
     if viability.status in terminal:
         active_candidates.pop(signal_id, None)
         return
@@ -234,9 +236,23 @@ async def _evaluate_candidate(signal_id: int) -> None:
     if not assessment.execution_ok:
         return
 
+    # V is based on the frozen detection/reference plan. Only after V authorizes
+    # an entry do we create the actual-fill management plan. Source-authored TP/SL
+    # stay absolute; Raeved-derived values re-anchor once to the expected fill.
+    expected_fill = paper.expected_fill_price(candidate['call_side'], snapshot.price)
+    execution_plan = build_execution_plan(
+        assessment.raeved_plan,
+        side=candidate['call_side'],
+        fill_price=expected_fill,
+        minimum_rr=float(runtime_values['min_execution_rr']),
+    )
+    candidate['execution_plan_preview'] = execution_plan
+    if execution_plan is None or not execution_plan.valid:
+        return
+
     execution_signal = signal.model_copy(update={'side': candidate['call_side']})
     prices = {k.upper(): v.price for k, v in market.latest.items()}
-    trade = paper.simulate(execution_signal, snapshot.price, prices)
+    trade = paper.simulate(execution_signal, snapshot.price, prices, execution_plan=execution_plan)
     if not trade:
         return
 
@@ -244,16 +260,35 @@ async def _evaluate_candidate(signal_id: int) -> None:
     candidate['executed'] = True
     active_candidates.pop(signal_id, None)
     log.info(
-        'FUTURES PAPER %s %s source_quality=%s source_gate=%s market_V=%s viability=%s leverage=%sx fill=%s',
+        'FUTURES PAPER %s %s source_quality=%s market_V=%s fill=%s exec_RR=%s TP_origin=%s SL_origin=%s',
         candidate['call_side'],
         signal.symbol,
         signal.score,
-        assessment.source_gate_ok,
         viability.viability_score,
-        viability.status,
-        paper.leverage,
         trade.fill_price,
+        execution_plan.first_target_rr,
+        execution_plan.targets_origin,
+        execution_plan.stop_origin,
     )
+
+
+async def _manage_paper_exits() -> None:
+    prices = {k.upper(): v.price for k, v in market.latest.items()}
+    if not prices or not paper.portfolio.open_lots:
+        return
+    for exit_event in paper.manage_exit_triggers(prices):
+        await store.save_exit(exit_event)
+        log.info(
+            'FUTURES PAPER EXIT %s %s %s%s qty=%s trigger=%s fill=%s realized=%s',
+            exit_event.position_side,
+            exit_event.symbol,
+            exit_event.trigger_type,
+            exit_event.trigger_index or '',
+            exit_event.quantity,
+            exit_event.trigger_price,
+            exit_event.fill_price,
+            exit_event.realized_pnl_usdt,
+        )
 
 
 async def process_post(post: SocialPost) -> None:
@@ -351,6 +386,13 @@ async def process_post(post: SocialPost) -> None:
 async def _candidate_loop() -> None:
     semaphore = asyncio.Semaphore(6)
     while True:
+        try:
+            await _manage_paper_exits()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception('Paper TP/SL management failed')
+
         ids = list(active_candidates)
 
         async def run_one(signal_id: int) -> None:
@@ -405,14 +447,18 @@ def _portfolio_payload() -> dict:
             direction = 1.0 if lot_side == 'LONG' else -1.0
             lot_unrealized = lot_qty * (current_price - fill_price) * direction
             open_fills.append({
+                'trade_id': lot.get('trade_id'),
                 'post_id': lot.get('post_id'),
                 'username': username,
                 'side': lot_side,
                 'quantity': lot_qty,
+                'original_quantity': lot.get('original_quantity'),
                 'fill_price': fill_price,
                 'source_score': lot.get('source_score'),
                 'current_notional_usdt': lot_qty * current_price,
                 'unrealized_pnl_usdt': lot_unrealized,
+                'targets_hit': lot.get('targets_hit', 0),
+                'execution_plan': lot.get('execution_plan'),
             })
             key = username.lower()
             if username and key not in seen_sources:
@@ -537,13 +583,21 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
             now=now,
             history_truncated=truncated,
         )
+        expected_fill = paper.expected_fill_price(call_side, snapshot.price) if call_side in {'LONG', 'SHORT'} else None
+        execution_preview = build_execution_plan(
+            raeved_plan,
+            side=call_side,
+            fill_price=expected_fill,
+            minimum_rr=float(runtime_values['min_execution_rr']),
+        ) if expected_fill else None
         row['current_price'] = snapshot.price
         row['current_price_at'] = snapshot.event_time.isoformat()
         row['viability'] = assessment.model_dump()
         row['raeved_plan'] = raeved_plan.model_dump() if raeved_plan else None
+        row['execution_plan_preview'] = execution_preview.model_dump() if execution_preview else None
         if int(row.get('trades') or 0) > 0:
             row['execution_status'] = 'executed'
-        elif assessment.execution_ok:
+        elif assessment.execution_ok and execution_preview is not None and execution_preview.valid:
             row['execution_status'] = 'eligible'
         else:
             row['execution_status'] = 'research'
@@ -574,7 +628,7 @@ async def lifespan(app: FastAPI):
     await ai.close()
 
 
-app = FastAPI(title='Raeved Crypto Futures Flow', version='0.8.0', lifespan=lifespan)
+app = FastAPI(title='Raeved Crypto Futures Flow', version='0.10.0', lifespan=lifespan)
 
 
 @app.get('/health')
@@ -592,14 +646,16 @@ async def health() -> dict:
         'market_symbols_discovered': max(0, len(market.symbols) - len(settings.symbols)),
         'source_score_floor': float(runtime_values['min_source_score']),
         'viability_threshold': float(runtime_values['min_signal_score']),
+        'min_execution_rr': float(runtime_values['min_execution_rr']),
         'signal_threshold': float(runtime_values['min_signal_score']),
         'paper_leverage': paper.leverage,
         'research_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
         'entry_max_deviation_pct': float(runtime_values['entry_max_deviation_pct']),
         'no_entry_max_age_seconds': int(runtime_values['no_entry_max_age_seconds']),
-        'viability_engine': 'semantic-source-gate+derived-targets-advisory+market-V',
+        'viability_engine': 'frozen-reference-plan+fill-anchored-execution-plan+market-V',
         'signal_filter': 'fresh-current-signals-only',
-        'position_attribution': 'open-signal-lots',
+        'position_attribution': 'open-signal-lots-with-execution-plans',
+        'position_management': 'per-lot-tp-scaleout+sl-close',
         'active_candidates': len(active_candidates),
         'derived_plan_policy': 'detection-baseline+pre-detection-ATR',
     }
@@ -669,6 +725,7 @@ async def get_runtime_settings_endpoint() -> dict:
             'liquidation_model': 'not implemented',
             'funding_payments': 'not implemented',
             'candidate_restart_reconstruction': 'not implemented',
+            'open_position_restart_reconstruction': 'not implemented',
         },
     }
 
