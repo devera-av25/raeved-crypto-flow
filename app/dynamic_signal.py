@@ -119,7 +119,6 @@ def evaluate_dynamic_signal(
     raeved_plan: RaevedDerivedPlan | None,
     bars: list[dict] | None,
     max_chase_pct: float,
-    no_entry_max_age_seconds: int | None = None,
     plan_start_at=None,
     now=None,
     history_truncated: bool = False,
@@ -128,10 +127,7 @@ def evaluate_dynamic_signal(
 
     ``THREADS_MAX_POST_AGE_SECONDS`` is the sole age/freshness gate and is
     enforced by ingestion/candidate lifetime. Once a post has been admitted into
-    this function, signal age does not create a second market-now/no-entry veto.
-
-    ``no_entry_max_age_seconds`` remains only as a temporary compatibility
-    keyword for older callers and is intentionally ignored.
+    this function, signal age does not create another market-now/no-entry veto.
 
     Source quality is frozen when DeepSeek interprets the post. Raeved fills any
     missing Entry/TP/SL once at detection, producing an effective plan. From then
