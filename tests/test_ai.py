@@ -99,6 +99,38 @@ def test_side_price_shorthand_trade_plan_is_kept_when_grounded():
     assert grounded.trade_plan.stop_loss == 59500
 
 
+def test_market_now_trade_plan_is_kept_without_inventing_numeric_entry():
+    post = _post('LONG BTC NOW!')
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['BTC'],
+        direction='bullish',
+        trade_plan=TradePlanExtraction(entry_kind='market_now'),
+    )
+
+    analysis = ground_analysis_assets(analysis, post)
+    grounded = ground_trade_plan(analysis, post)
+
+    assert grounded.trade_plan.entry_kind == 'market_now'
+    assert grounded.trade_plan.entry_low is None
+    assert grounded.trade_plan.entry_high is None
+
+
+def test_market_now_marker_is_dropped_when_literal_post_does_not_support_it():
+    post = _post('BTC looks constructive over the next few weeks')
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['BTC'],
+        direction='bullish',
+        trade_plan=TradePlanExtraction(entry_kind='market_now'),
+    )
+
+    analysis = ground_analysis_assets(analysis, post)
+    grounded = ground_trade_plan(analysis, post)
+
+    assert grounded.trade_plan.entry_kind == 'none'
+
+
 def test_trade_plan_drops_hallucinated_price_not_present_in_post():
     post = _post('LONG BTC: 60400')
     analysis = AIAnalysis(
