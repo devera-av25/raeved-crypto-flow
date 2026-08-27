@@ -23,40 +23,54 @@ def test_directional_call_can_be_tradeable_with_derived_plan_and_market_confirma
         _bar(now - timedelta(minutes=1), 100.0, 100.3, 99.9, 100.2),
     ]
     plan = derive_raeved_plan(
-        side='LONG',
-        baseline_price=100,
-        baseline_at=baseline_at,
-        bars=bars,
-        entry_low=None,
-        entry_high=None,
-        entry_kind='none',
-        targets=[],
-        stop_loss=None,
+        side='LONG', baseline_price=100, baseline_at=baseline_at, bars=bars,
+        entry_low=None, entry_high=None, entry_kind='none', targets=[], stop_loss=None,
     )
 
     assessment = evaluate_dynamic_signal(
-        source_score=51.5,
-        source_score_floor=50,
-        viability_threshold=75,
-        event_type='directional_call',
-        side='LONG',
-        current_price=100.4,
-        post_created_at=now - timedelta(minutes=10),
-        plan_start_at=baseline_at,
-        source_time_price=99.5,
-        source_entry_kind='none',
-        raeved_plan=plan,
-        bars=bars,
-        max_chase_pct=3,
-        no_entry_max_age_seconds=300,
-        now=now,
+        source_score=51.5, source_score_floor=50, viability_threshold=75,
+        event_type='directional_call', side='LONG', current_price=100.4,
+        post_created_at=now - timedelta(minutes=10), plan_start_at=baseline_at,
+        source_time_price=99.5, source_entry_kind='none', raeved_plan=plan,
+        bars=bars, max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
     )
 
     assert assessment.source_score == 51.5
     assert assessment.source_gate_ok is True
     assert assessment.viability_score >= 75
     assert assessment.execution_ok is True
+    assert assessment.viability.target_hits_gate_entry is False
     assert round(assessment.market_adjustment, 6) == round(assessment.viability_score - 51.5, 6)
+
+
+def test_derived_tp_hit_does_not_create_dead_zone_between_wait_and_execution():
+    now = datetime(2026, 8, 27, 12, 20, tzinfo=timezone.utc)
+    baseline_at = now - timedelta(minutes=2)
+    bars = [
+        _bar(now - timedelta(minutes=5), 99.2, 99.5, 99.0, 99.3),
+        _bar(now - timedelta(minutes=1), 100.5, 101.2, 100.4, 101.0),
+    ]
+    plan = derive_raeved_plan(
+        side='LONG', baseline_price=100, baseline_at=baseline_at, bars=[],
+        entry_low=None, entry_high=None, entry_kind='none', targets=[], stop_loss=None,
+    )
+    # With the 0.75% derived stop floor, TP1 is 100.75 and has already been
+    # crossed. That synthetic TP must remain advisory; otherwise V would be hard
+    # capped at 45 exactly when the market finally confirms the call.
+    assessment = evaluate_dynamic_signal(
+        source_score=80, source_score_floor=50, viability_threshold=75,
+        event_type='directional_call', side='LONG', current_price=101.0,
+        post_created_at=now - timedelta(minutes=15), plan_start_at=baseline_at,
+        source_time_price=98.0, source_entry_kind='none', raeved_plan=plan,
+        bars=bars, max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
+    )
+
+    assert plan.targets_origin == 'derived_rr_1_2_3'
+    assert assessment.viability.tp_hit_count >= 1
+    assert assessment.viability.target_hits_gate_entry is False
+    assert assessment.viability.status == 'moving_as_expected'
+    assert assessment.viability_score >= 75
+    assert assessment.execution_ok is True
 
 
 def test_market_analysis_is_research_only_even_when_price_moves_directionally():
@@ -67,33 +81,16 @@ def test_market_analysis_is_research_only_even_when_price_moves_directionally():
         _bar(now - timedelta(minutes=1), 100.0, 100.3, 99.9, 100.2),
     ]
     plan = derive_raeved_plan(
-        side='LONG',
-        baseline_price=100,
-        baseline_at=baseline_at,
-        bars=bars,
-        entry_low=None,
-        entry_high=None,
-        entry_kind='none',
-        targets=[],
-        stop_loss=None,
+        side='LONG', baseline_price=100, baseline_at=baseline_at, bars=bars,
+        entry_low=None, entry_high=None, entry_kind='none', targets=[], stop_loss=None,
     )
 
     assessment = evaluate_dynamic_signal(
-        source_score=90,
-        source_score_floor=50,
-        viability_threshold=75,
-        event_type='market_analysis',
-        side='LONG',
-        current_price=100.8,
-        post_created_at=now - timedelta(minutes=5),
-        plan_start_at=baseline_at,
-        source_time_price=99.5,
-        source_entry_kind='none',
-        raeved_plan=plan,
-        bars=bars,
-        max_chase_pct=3,
-        no_entry_max_age_seconds=300,
-        now=now,
+        source_score=90, source_score_floor=50, viability_threshold=75,
+        event_type='market_analysis', side='LONG', current_price=100.8,
+        post_created_at=now - timedelta(minutes=5), plan_start_at=baseline_at,
+        source_time_price=99.5, source_entry_kind='none', raeved_plan=plan,
+        bars=bars, max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
     )
 
     assert assessment.viability.status == 'research_only'
@@ -109,33 +106,16 @@ def test_high_source_quality_does_not_override_bad_market_viability():
         _bar(now - timedelta(minutes=1), 97.5, 97.7, 96.5, 96.8),
     ]
     plan = derive_raeved_plan(
-        side='LONG',
-        baseline_price=100,
-        baseline_at=baseline_at,
-        bars=[],
-        entry_low=100,
-        entry_high=100,
-        entry_kind='explicit_entry',
-        targets=[105],
-        stop_loss=95,
+        side='LONG', baseline_price=100, baseline_at=baseline_at, bars=[],
+        entry_low=100, entry_high=100, entry_kind='explicit_entry', targets=[105], stop_loss=95,
     )
 
     assessment = evaluate_dynamic_signal(
-        source_score=88,
-        source_score_floor=50,
-        viability_threshold=75,
-        event_type='new_trade_setup',
-        side='LONG',
-        current_price=96.8,
-        post_created_at=now - timedelta(minutes=10),
-        plan_start_at=baseline_at,
-        source_time_price=100,
-        source_entry_kind='explicit_entry',
-        raeved_plan=plan,
-        bars=bars,
-        max_chase_pct=3,
-        no_entry_max_age_seconds=300,
-        now=now,
+        source_score=88, source_score_floor=50, viability_threshold=75,
+        event_type='new_trade_setup', side='LONG', current_price=96.8,
+        post_created_at=now - timedelta(minutes=10), plan_start_at=baseline_at,
+        source_time_price=100, source_entry_kind='explicit_entry', raeved_plan=plan,
+        bars=bars, max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
     )
 
     assert assessment.source_gate_ok is True
@@ -151,33 +131,16 @@ def test_strong_market_does_not_erase_semantic_uncertainty_below_source_floor():
         _bar(now - timedelta(minutes=1), 100.0, 100.3, 99.9, 100.2),
     ]
     plan = derive_raeved_plan(
-        side='LONG',
-        baseline_price=100,
-        baseline_at=baseline_at,
-        bars=bars,
-        entry_low=None,
-        entry_high=None,
-        entry_kind='none',
-        targets=[],
-        stop_loss=None,
+        side='LONG', baseline_price=100, baseline_at=baseline_at, bars=bars,
+        entry_low=None, entry_high=None, entry_kind='none', targets=[], stop_loss=None,
     )
 
     assessment = evaluate_dynamic_signal(
-        source_score=35,
-        source_score_floor=50,
-        viability_threshold=75,
-        event_type='directional_call',
-        side='LONG',
-        current_price=100.4,
-        post_created_at=now - timedelta(minutes=8),
-        plan_start_at=baseline_at,
-        source_time_price=99.4,
-        source_entry_kind='none',
-        raeved_plan=plan,
-        bars=bars,
-        max_chase_pct=3,
-        no_entry_max_age_seconds=300,
-        now=now,
+        source_score=35, source_score_floor=50, viability_threshold=75,
+        event_type='directional_call', side='LONG', current_price=100.4,
+        post_created_at=now - timedelta(minutes=8), plan_start_at=baseline_at,
+        source_time_price=99.4, source_entry_kind='none', raeved_plan=plan,
+        bars=bars, max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
     )
 
     assert assessment.viability_score >= 75
@@ -188,33 +151,16 @@ def test_strong_market_does_not_erase_semantic_uncertainty_below_source_floor():
 def test_lifecycle_update_never_becomes_candidate_even_with_high_source_score():
     now = datetime(2026, 8, 27, 12, 20, tzinfo=timezone.utc)
     plan = derive_raeved_plan(
-        side='LONG',
-        baseline_price=100,
-        baseline_at=now,
-        bars=[],
-        entry_low=None,
-        entry_high=None,
-        entry_kind='none',
-        targets=[],
-        stop_loss=None,
+        side='LONG', baseline_price=100, baseline_at=now, bars=[],
+        entry_low=None, entry_high=None, entry_kind='none', targets=[], stop_loss=None,
     )
 
     assessment = evaluate_dynamic_signal(
-        source_score=95,
-        source_score_floor=50,
-        viability_threshold=75,
-        event_type='position_closed',
-        side='LONG',
-        current_price=101,
-        post_created_at=now - timedelta(seconds=30),
-        plan_start_at=now,
-        source_time_price=100,
-        source_entry_kind='none',
-        raeved_plan=plan,
-        bars=[],
-        max_chase_pct=3,
-        no_entry_max_age_seconds=300,
-        now=now,
+        source_score=95, source_score_floor=50, viability_threshold=75,
+        event_type='position_closed', side='LONG', current_price=101,
+        post_created_at=now - timedelta(seconds=30), plan_start_at=now,
+        source_time_price=100, source_entry_kind='none', raeved_plan=plan,
+        bars=[], max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
     )
 
     assert assessment.viability.status == 'update_only'
@@ -226,33 +172,16 @@ def test_market_now_expires_even_though_raeved_has_detection_baseline_plan():
     now = datetime(2026, 8, 27, 12, 20, tzinfo=timezone.utc)
     baseline_at = now - timedelta(minutes=10)
     plan = derive_raeved_plan(
-        side='LONG',
-        baseline_price=100,
-        baseline_at=baseline_at,
-        bars=[],
-        entry_low=None,
-        entry_high=None,
-        entry_kind='market_now',
-        targets=[],
-        stop_loss=None,
+        side='LONG', baseline_price=100, baseline_at=baseline_at, bars=[],
+        entry_low=None, entry_high=None, entry_kind='market_now', targets=[], stop_loss=None,
     )
 
     assessment = evaluate_dynamic_signal(
-        source_score=90,
-        source_score_floor=50,
-        viability_threshold=75,
-        event_type='new_trade_setup',
-        side='LONG',
-        current_price=100.5,
-        post_created_at=now - timedelta(minutes=10),
-        plan_start_at=baseline_at,
-        source_time_price=99.8,
-        source_entry_kind='market_now',
-        raeved_plan=plan,
-        bars=[],
-        max_chase_pct=3,
-        no_entry_max_age_seconds=300,
-        now=now,
+        source_score=90, source_score_floor=50, viability_threshold=75,
+        event_type='new_trade_setup', side='LONG', current_price=100.5,
+        post_created_at=now - timedelta(minutes=10), plan_start_at=baseline_at,
+        source_time_price=99.8, source_entry_kind='market_now', raeved_plan=plan,
+        bars=[], max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
     )
 
     assert assessment.viability.status == 'stale_market_call'
