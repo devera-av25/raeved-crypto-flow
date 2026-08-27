@@ -32,6 +32,7 @@ def test_extracts_buy_zone_without_entry_word():
 
 def test_does_not_treat_leverage_as_shorthand_entry():
     assert extract_explicit_entry_zone('#BMT/USDT: LONG: 50x') is None
+    assert extract_explicit_entry_zone('#BTR/USDT: LONG: 20X50') is None
 
 
 def test_hour_old_signal_can_execute_when_market_is_near_explicit_entry():
