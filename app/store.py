@@ -6,7 +6,7 @@ from statistics import median
 
 import aiosqlite
 
-from .models import PaperTrade, Signal, SocialPost
+from .models import PaperExit, PaperTrade, Signal, SocialPost
 
 
 HORIZON_COLUMNS = {
@@ -56,6 +56,22 @@ class Store:
                     fill_price REAL NOT NULL,
                     fee_usdt REAL NOT NULL,
                     notional_usdt REAL NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS paper_exit_events (
+                    id TEXT PRIMARY KEY,
+                    parent_trade_id TEXT NOT NULL,
+                    signal_post_id TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    position_side TEXT NOT NULL,
+                    quantity REAL NOT NULL,
+                    trigger_type TEXT NOT NULL,
+                    trigger_index INTEGER,
+                    trigger_price REAL NOT NULL,
+                    fill_price REAL NOT NULL,
+                    fee_usdt REAL NOT NULL,
+                    realized_pnl_usdt REAL NOT NULL,
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS signal_outcomes (
@@ -109,14 +125,13 @@ class Store:
                 CREATE INDEX IF NOT EXISTS idx_signals_created_at ON signals(created_at);
                 CREATE INDEX IF NOT EXISTS idx_signals_username ON signals(username);
                 CREATE INDEX IF NOT EXISTS idx_trades_created_at ON trades(created_at);
+                CREATE INDEX IF NOT EXISTS idx_exit_events_created_at ON paper_exit_events(created_at);
+                CREATE INDEX IF NOT EXISTS idx_exit_events_parent_trade ON paper_exit_events(parent_trade_id);
                 CREATE INDEX IF NOT EXISTS idx_outcomes_username ON signal_outcomes(username);
                 CREATE INDEX IF NOT EXISTS idx_outcomes_baseline_at ON signal_outcomes(baseline_at);
                 CREATE INDEX IF NOT EXISTS idx_equity_timestamp ON equity_snapshots(timestamp);
             ''')
 
-            # Lightweight forward migration for users keeping an existing
-            # futures research DB. CREATE TABLE IF NOT EXISTS does not add new
-            # columns to an already-created SQLite table.
             columns = {
                 row[1]
                 for row in await (await db.execute('PRAGMA table_info(signal_outcomes)')).fetchall()
@@ -176,6 +191,33 @@ class Store:
                     trade.fee_usdt,
                     trade.notional_usdt,
                     trade.created_at.isoformat(),
+                ),
+            )
+            await db.commit()
+
+    async def save_exit(self, exit_event: PaperExit) -> None:
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute(
+                '''INSERT INTO paper_exit_events (
+                       id, parent_trade_id, signal_post_id, username, symbol,
+                       position_side, quantity, trigger_type, trigger_index,
+                       trigger_price, fill_price, fee_usdt, realized_pnl_usdt, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                (
+                    exit_event.id,
+                    exit_event.parent_trade_id,
+                    exit_event.signal_post_id,
+                    exit_event.username,
+                    exit_event.symbol,
+                    exit_event.position_side,
+                    exit_event.quantity,
+                    exit_event.trigger_type,
+                    exit_event.trigger_index,
+                    exit_event.trigger_price,
+                    exit_event.fill_price,
+                    exit_event.fee_usdt,
+                    exit_event.realized_pnl_usdt,
+                    exit_event.created_at.isoformat(),
                 ),
             )
             await db.commit()
@@ -315,7 +357,9 @@ class Store:
                 'SELECT * FROM signals ORDER BY created_at DESC LIMIT ?', (limit,))).fetchall()]
             trades = [dict(r) for r in await (await db.execute(
                 'SELECT * FROM trades ORDER BY created_at DESC LIMIT ?', (limit,))).fetchall()]
-        return {'posts': posts, 'signals': signals, 'trades': trades}
+            exits = [dict(r) for r in await (await db.execute(
+                'SELECT * FROM paper_exit_events ORDER BY created_at DESC LIMIT ?', (limit,))).fetchall()]
+        return {'posts': posts, 'signals': signals, 'trades': trades, 'exits': exits}
 
     async def analytics(
         self,
@@ -386,6 +430,10 @@ class Store:
 
             trades = [dict(r) for r in await (await db.execute(
                 'SELECT * FROM trades WHERE created_at >= ? ORDER BY created_at DESC',
+                (cutoff_iso,),
+            )).fetchall()]
+            exits = [dict(r) for r in await (await db.execute(
+                'SELECT * FROM paper_exit_events WHERE created_at >= ? ORDER BY created_at DESC',
                 (cutoff_iso,),
             )).fetchall()]
 
@@ -514,9 +562,6 @@ class Store:
                 'post_id': row['post_id'],
                 'username': row['username'],
                 'symbol': row['symbol'],
-                # call_side is the source/model interpretation and is visible
-                # even below the execution threshold. side remains Raeved's
-                # deterministic execution decision.
                 'call_side': call_side,
                 'side': row['side'],
                 'actionable': row['side'] != 'NONE',
@@ -560,6 +605,9 @@ class Store:
                 'signals': len(rows),
                 'actionable_signals': sum(1 for row in rows if row['side'] != 'NONE'),
                 'trades': len(trades),
+                'exits': len(exits),
+                'tp_exits': sum(1 for item in exits if item.get('trigger_type') == 'TP'),
+                'sl_exits': sum(1 for item in exits if item.get('trigger_type') == 'SL'),
                 'market_observed': sum(1 for row in rows if row.get('market_supported')),
                 'unsupported_markets': sum(1 for row in rows if row.get('market_supported') == 0),
                 'avg_score': _avg([float(row['score']) for row in rows]),
@@ -588,6 +636,7 @@ class Store:
                 for row in equity_rows
             ],
             'recent_outcomes': recent_outcomes,
+            'recent_exits': exits[:75],
         }
 
 
