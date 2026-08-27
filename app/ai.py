@@ -21,6 +21,7 @@ Rules:
 - Never invent an asset, price, target, stop, leverage, or margin mode.
 - A single price attached directly to a side+asset shorthand is an entry even when the word ENTRY is absent. Example: "LONG BTC: 60400" means BTC bullish with entry_low=60400, entry_high=60400, entry_kind="side_price_shorthand".
 - Likewise "BTC SHORT @ 61250" is a short entry, not a target.
+- An immediate instruction such as "LONG BTC NOW!", "SHORT ETH now", "buy SOL now", or an equally explicit side+asset command to enter at market immediately has no numeric source entry. Set entry_low=null, entry_high=null, entry_kind="market_now". Do not invent the current price; Raeved will obtain the historical Binance futures price at the post timestamp separately.
 - "BUY ZONE", "SELL ZONE", "LONG ZONE", and "SHORT ZONE" values are entry zones when clearly tied to the asset.
 - Explicit "ENTRY", "ENTRY PRICE", or "ENTRY ZONE" values are entries.
 - "above"/"below" breakout levels are triggers, not ordinary entries; use entry_kind="trigger" only when the post clearly describes a trigger.
@@ -33,9 +34,10 @@ Rules:
 
 Examples:
 1) "LONG BTC: 60400" -> asset BTC, bullish, entry 60400..60400, side_price_shorthand.
-2) "#AIO/USDT BUY (LONG) | Entry: 0.4640 | TP1 0.4730 | TP2 0.4920 | SL 0.4350 | Cross 25x-50x" -> AIO bullish, entry 0.4640, targets [0.4730,0.4920], stop 0.4350, leverage 25..50, cross.
-3) "#BICO LONG SETUP | BUY ZONE $0.022 | TARGETS $0.025 -> $0.035 | STOP $0.017" -> BICO bullish, entry 0.022, targets [0.025,0.035], stop 0.017, buy_sell_zone.
-4) "$ETH reversal update, first target reached" -> ETH may be relevant/bullish context, but do NOT invent an entry if no entry is stated.
+2) "LONG BTC NOW!" -> asset BTC, bullish, entry_low null, entry_high null, market_now.
+3) "#AIO/USDT BUY (LONG) | Entry: 0.4640 | TP1 0.4730 | TP2 0.4920 | SL 0.4350 | Cross 25x-50x" -> AIO bullish, entry 0.4640, targets [0.4730,0.4920], stop 0.4350, leverage 25..50, cross.
+4) "#BICO LONG SETUP | BUY ZONE $0.022 | TARGETS $0.025 -> $0.035 | STOP $0.017" -> BICO bullish, entry 0.022, targets [0.025,0.035], stop 0.017, buy_sell_zone.
+5) "$ETH reversal update, first target reached" -> ETH may be relevant/bullish context, but do NOT invent an entry if no entry is stated.
 '''
 
 ASSET_ALIASES = {
@@ -53,6 +55,7 @@ CANONICAL_ASSET_NAMES = {
 NUMBER_PATTERN = re.compile(r'(?<![A-Za-z0-9])\$?(\d+(?:\.\d+)?)(?![A-Za-z0-9])')
 LEVERAGE_PATTERN = re.compile(r'(?<![\d.])(\d+(?:\.\d+)?)\s*[xX]\b')
 ENTRY_WORDS = re.compile(r'\b(?:entry|buy\s*zone|sell\s*zone|long\s*zone|short\s*zone)\b', re.IGNORECASE)
+IMMEDIATE_ENTRY_WORDS = re.compile(r'\b(?:now|right\s+now|at\s+market|market\s+now)\b', re.IGNORECASE)
 EXCLUDE_SHORTHAND_WORDS = re.compile(r'\b(?:target|targets|tp\d*|take[-\s]?profit|stop|stoploss|stop[-\s]?loss|sl|leverage)\b', re.IGNORECASE)
 
 
@@ -104,12 +107,19 @@ def _number_present(value: float | None, numbers: list[float]) -> bool:
     return any(abs(candidate - value) <= tolerance for candidate in numbers)
 
 
+def _asset_pattern(asset: str) -> re.Pattern:
+    escaped_asset = re.escape(asset)
+    aliases = [escaped_asset] + [re.escape(alias) for alias in ASSET_ALIASES.get(asset, ())]
+    return re.compile(
+        rf'(?:[$#]?\b(?:{"|".join(aliases)})\b(?:\s*/\s*USDT)?|\b{escaped_asset}USDT\b)',
+        re.IGNORECASE,
+    )
+
+
 def _entry_semantically_supported(text: str, asset: str, values: list[float]) -> bool:
     if not values:
         return False
-    escaped_asset = re.escape(asset)
-    aliases = [escaped_asset] + [re.escape(alias) for alias in ASSET_ALIASES.get(asset, ())]
-    asset_pattern = re.compile(rf'(?:[$#]?\b(?:{"|".join(aliases)})\b(?:\s*/\s*USDT)?|\b{escaped_asset}USDT\b)', re.IGNORECASE)
+    asset_pattern = _asset_pattern(asset)
     side_pattern = re.compile(r'\b(?:long|short|buy|sell)\b', re.IGNORECASE)
 
     for line in str(text or '').splitlines():
@@ -128,6 +138,27 @@ def _entry_semantically_supported(text: str, asset: str, values: list[float]) ->
         if side_pattern.search(line) and asset_pattern.search(line) and not EXCLUDE_SHORTHAND_WORDS.search(line):
             return True
 
+    return False
+
+
+def _market_now_semantically_supported(text: str, asset: str) -> bool:
+    """Ground an LLM market-now interpretation without deciding semantics via regex.
+
+    The LLM remains responsible for interpreting intent. This validator only
+    confirms that the literal source contains the named asset, a side command,
+    and an immediate-market phrase on the same line.
+    """
+
+    asset_pattern = _asset_pattern(asset)
+    side_pattern = re.compile(r'\b(?:long|short|buy|sell)\b', re.IGNORECASE)
+    for line in str(text or '').splitlines():
+        if (
+            asset_pattern.search(line)
+            and side_pattern.search(line)
+            and IMMEDIATE_ENTRY_WORDS.search(line)
+            and not EXCLUDE_SHORTHAND_WORDS.search(line)
+        ):
+            return True
     return False
 
 
@@ -167,18 +198,22 @@ def ground_trade_plan(analysis: AIAnalysis, post: SocialPost) -> AIAnalysis:
     if high is None and low is not None:
         high = low
 
-    entry_values = [value for value in (low, high) if value is not None]
-    entry_valid = (
-        bool(entry_values)
-        and all(_number_present(value, numbers) for value in entry_values)
-        and _entry_semantically_supported(post.text, asset, entry_values)
-    )
-    if not entry_valid:
+    if plan.entry_kind == 'market_now' and _market_now_semantically_supported(post.text, asset):
         low = high = None
-        entry_kind = 'none'
+        entry_kind = 'market_now'
     else:
-        low, high = min(float(low), float(high)), max(float(low), float(high))
-        entry_kind = plan.entry_kind if plan.entry_kind != 'none' else 'explicit_entry'
+        entry_values = [value for value in (low, high) if value is not None]
+        entry_valid = (
+            bool(entry_values)
+            and all(_number_present(value, numbers) for value in entry_values)
+            and _entry_semantically_supported(post.text, asset, entry_values)
+        )
+        if not entry_valid:
+            low = high = None
+            entry_kind = 'none'
+        else:
+            low, high = min(float(low), float(high)), max(float(low), float(high))
+            entry_kind = plan.entry_kind if plan.entry_kind != 'none' else 'explicit_entry'
 
     targets: list[float] = []
     for value in plan.targets:
