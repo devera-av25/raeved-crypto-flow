@@ -1,0 +1,163 @@
+from datetime import datetime, timezone
+
+from app.derived_plan import derive_raeved_plan
+from app.execution_plan import build_execution_plan
+from app.models import AIAnalysis
+from app.paper import FuturesPaperExecutor, SignalEngine
+
+
+def _derived(side='LONG'):
+    return derive_raeved_plan(
+        side=side,
+        baseline_price=100,
+        baseline_at=datetime(2026, 8, 27, tzinfo=timezone.utc),
+        bars=[],
+        entry_low=None,
+        entry_high=None,
+        entry_kind='none',
+        targets=[],
+        stop_loss=None,
+        minimum_stop_pct=0.02,
+    )
+
+
+def test_fully_derived_plan_reanchors_tp_and_sl_to_actual_fill():
+    reference = _derived('LONG')
+    assert reference is not None
+    assert reference.entry_price == 100
+    assert reference.risk_distance == 2
+
+    plan = build_execution_plan(reference, side='LONG', fill_price=101, minimum_rr=1)
+
+    assert plan is not None and plan.valid is True
+    assert plan.entry_price == 101
+    assert plan.stop_loss == 99
+    assert plan.targets == [103, 105, 107]
+    assert plan.stop_origin == 'derived_reanchored_to_fill'
+    assert plan.targets_origin == 'derived_reanchored_to_fill'
+    assert plan.first_target_rr == 1
+
+
+def test_source_tp_and_sl_remain_absolute_when_fill_improves():
+    reference = derive_raeved_plan(
+        side='LONG',
+        baseline_price=75_000,
+        baseline_at=datetime(2026, 8, 27, tzinfo=timezone.utc),
+        bars=[],
+        entry_low=75_000,
+        entry_high=75_000,
+        entry_kind='explicit_entry',
+        targets=[78_000],
+        stop_loss=73_000,
+    )
+    plan = build_execution_plan(reference, side='LONG', fill_price=74_500, minimum_rr=1)
+
+    assert plan is not None and plan.valid is True
+    assert plan.stop_loss == 73_000
+    assert plan.targets == [78_000]
+    assert plan.stop_origin == 'source'
+    assert plan.targets_origin == 'source'
+    assert round(plan.first_target_rr, 4) == round(3500 / 1500, 4)
+
+
+def test_source_stop_plus_missing_targets_derives_targets_from_actual_fill_risk():
+    reference = derive_raeved_plan(
+        side='LONG',
+        baseline_price=75_000,
+        baseline_at=datetime(2026, 8, 27, tzinfo=timezone.utc),
+        bars=[],
+        entry_low=75_000,
+        entry_high=75_000,
+        entry_kind='explicit_entry',
+        targets=[],
+        stop_loss=73_000,
+    )
+    plan = build_execution_plan(reference, side='LONG', fill_price=74_500, minimum_rr=1)
+
+    assert plan is not None and plan.valid is True
+    assert plan.stop_loss == 73_000
+    assert plan.targets == [76_000, 77_500, 79_000]
+    assert plan.targets_origin == 'derived_reanchored_to_fill'
+
+
+def test_worse_fill_blocks_source_plan_when_first_tp_rr_is_too_low():
+    reference = derive_raeved_plan(
+        side='LONG',
+        baseline_price=75_000,
+        baseline_at=datetime(2026, 8, 27, tzinfo=timezone.utc),
+        bars=[],
+        entry_low=75_000,
+        entry_high=75_000,
+        entry_kind='explicit_entry',
+        targets=[78_000],
+        stop_loss=73_000,
+    )
+    plan = build_execution_plan(reference, side='LONG', fill_price=76_500, minimum_rr=1)
+
+    assert plan is not None
+    assert plan.valid is False
+    assert plan.first_target_rr < 1
+
+
+def test_fill_at_or_beyond_first_source_target_is_invalid():
+    reference = derive_raeved_plan(
+        side='LONG',
+        baseline_price=100,
+        baseline_at=datetime(2026, 8, 27, tzinfo=timezone.utc),
+        bars=[],
+        entry_low=100,
+        entry_high=100,
+        entry_kind='explicit_entry',
+        targets=[105, 110],
+        stop_loss=95,
+    )
+    plan = build_execution_plan(reference, side='LONG', fill_price=105.1, minimum_rr=0)
+
+    assert plan is not None
+    assert plan.valid is False
+    assert 'first source-authored target' in plan.reason
+
+
+def test_open_lot_scales_out_at_targets_then_stop_closes_remainder():
+    engine = SignalEngine(min_score=0)
+    signal = engine.build(
+        'post-1',
+        'source_a',
+        AIAnalysis(
+            relevant=True,
+            assets=['BTC'],
+            event_type='directional_call',
+            direction='bullish',
+            confidence=1,
+            impact=1,
+            urgency=1,
+            risk=0,
+        ),
+    )[0]
+    paper = FuturesPaperExecutor(
+        starting_cash=10_000,
+        max_position_pct=.30,
+        max_asset_exposure_pct=.50,
+        fee_rate=0,
+        slippage_rate=0,
+    )
+    reference = _derived('LONG')
+    plan = build_execution_plan(reference, side='LONG', fill_price=100, minimum_rr=1)
+
+    trade = paper.simulate(signal, 100, {'BTCUSDT': 100}, execution_plan=plan)
+    assert trade is not None
+    original_qty = trade.quantity
+
+    first = paper.manage_exit_triggers({'BTCUSDT': 102.1})
+    assert len(first) == 1
+    assert first[0].trigger_type == 'TP'
+    assert first[0].trigger_index == 1
+    assert round(first[0].quantity, 10) == round(original_qty / 3, 10)
+    assert round(abs(paper.portfolio.positions['BTCUSDT']), 10) == round(original_qty * 2 / 3, 10)
+    assert paper.portfolio.open_lots['BTCUSDT'][0]['targets_hit'] == 1
+
+    stopped = paper.manage_exit_triggers({'BTCUSDT': 97.5})
+    assert len(stopped) == 1
+    assert stopped[0].trigger_type == 'SL'
+    assert 'BTCUSDT' not in paper.portfolio.positions
+    assert 'BTCUSDT' not in paper.portfolio.open_lots
