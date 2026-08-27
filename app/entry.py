@@ -8,7 +8,6 @@ ENTRY_PATTERN = re.compile(r'\bentry\b', re.IGNORECASE)
 ZONE_PATTERN = re.compile(r'\b(?:buy|sell|long|short)\s*zone\b', re.IGNORECASE)
 STOP_TOKENS = re.compile(r'\b(?:target|targets|tp\d*|take[-\s]?profit|stop|stoploss|stop[-\s]?loss|sl|leverage|funding)\b', re.IGNORECASE)
 SIDE_ASSET_PRICE_PATTERNS = (
-    # LONG BTC: 60400 / SHORT $ETH @ 2550 / BUY #AIO 0.0464
     re.compile(
         r'\b(?:long|short|buy|sell)\b\s*'
         r'(?:[:\-]\s*)?'
@@ -16,7 +15,6 @@ SIDE_ASSET_PRICE_PATTERNS = (
         r'(?:@|:|=)?\s*\$?(\d+(?:\.\d+)?)(?![\d.])(?!\s*[xX](?:\b|\d))',
         re.IGNORECASE,
     ),
-    # BTC LONG: 60400 / $ETH SHORT @ 2550
     re.compile(
         r'(?:[$#]?[A-Za-z][A-Za-z0-9]{1,11}(?:\s*/\s*USDT)?)\s*'
         r'\b(?:long|short|buy|sell)\b\s*(?:@|:|=)?\s*'
@@ -53,13 +51,7 @@ def _positive_numbers(text: str) -> list[float]:
 
 
 def extract_explicit_entry_zone(text: str) -> tuple[float, float] | None:
-    """Extract high-confidence entry prices from common futures signal formats.
-
-    Deterministic parsing intentionally handles only formats whose semantics are
-    strong enough to trust without guessing: explicit ENTRY labels, BUY/SELL/
-    LONG/SHORT zones, and compact side+asset+price shorthand such as
-    ``LONG BTC: 60400``. TP/SL/leverage numbers are excluded.
-    """
+    """Extract high-confidence entry prices from common futures signal formats."""
 
     values: list[float] = []
     lines = str(text or '').splitlines()
@@ -87,7 +79,6 @@ def extract_explicit_entry_zone(text: str) -> tuple[float, float] | None:
             values.extend(_positive_numbers(tail))
             continue
 
-        # Avoid interpreting lines explicitly describing targets/stops/leverage.
         if STOP_TOKENS.search(line):
             continue
         for pattern in SIDE_ASSET_PRICE_PATTERNS:
@@ -124,17 +115,17 @@ def validate_entry_gate(
     current_price: float,
     *,
     max_entry_deviation_pct: float,
-    no_entry_max_age_seconds: int,
     semantic_entry_low: float | None = None,
     semantic_entry_high: float | None = None,
     now: datetime | None = None,
 ) -> EntryGateResult:
-    """Decide whether a paper execution is still close enough to the intended entry.
+    """Check entry-price proximity after the Threads age gate admitted a post.
 
-    Deterministic text extraction is preferred. A grounded LLM trade-plan entry
-    may be supplied as a fallback for formats that are semantically clear to the
-    model but not covered by the compact parser. The LLM value is only accepted
-    after the AI layer has verified that the number literally exists in the post.
+    Freshness is intentionally NOT decided here. ``THREADS_MAX_POST_AGE_SECONDS``
+    is the sole post-age gate upstream. If the source has a grounded entry, this
+    helper can still reject a chase that is too far from that entry. If no source
+    entry exists, the post remains eligible for Raeved's derived-plan/market-V
+    evaluation rather than being rejected by a second timer.
     """
 
     now = now or datetime.now(timezone.utc)
@@ -164,9 +155,8 @@ def validate_entry_gate(
             post_age_seconds=round(age_seconds, 3),
         )
 
-    fresh_enough = age_seconds <= max(0, int(no_entry_max_age_seconds))
     return EntryGateResult(
-        passed=fresh_enough,
-        reason='fresh_without_explicit_entry' if fresh_enough else 'stale_without_explicit_entry',
+        passed=True,
+        reason='no_source_entry_use_derived_plan',
         post_age_seconds=round(age_seconds, 3),
     )
