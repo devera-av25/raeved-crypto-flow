@@ -35,30 +35,29 @@ def test_does_not_treat_leverage_as_shorthand_entry():
     assert extract_explicit_entry_zone('#BTR/USDT: LONG: 20X50') is None
 
 
-def test_hour_old_signal_can_execute_when_market_is_near_explicit_entry():
+def test_admitted_old_signal_can_execute_when_market_is_near_explicit_entry():
     now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
     result = validate_entry_gate(
         'ENTRY: 100.0',
         now - timedelta(minutes=55),
         102.5,
         max_entry_deviation_pct=0.03,
-        no_entry_max_age_seconds=300,
         now=now,
     )
 
     assert result.passed is True
     assert result.reason == 'entry_within_tolerance'
     assert result.distance_pct == 2.5
+    assert result.post_age_seconds == 3300
 
 
-def test_hour_old_shorthand_signal_can_execute_when_market_is_near_entry():
+def test_admitted_shorthand_signal_can_execute_when_market_is_near_entry():
     now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
     result = validate_entry_gate(
         'LONG BTC: 60400',
         now - timedelta(minutes=30),
         61000,
         max_entry_deviation_pct=0.03,
-        no_entry_max_age_seconds=300,
         now=now,
     )
 
@@ -67,14 +66,13 @@ def test_hour_old_shorthand_signal_can_execute_when_market_is_near_entry():
     assert result.reason == 'entry_within_tolerance'
 
 
-def test_hour_old_signal_is_blocked_when_market_has_moved_too_far_from_entry():
+def test_admitted_signal_is_blocked_when_market_has_moved_too_far_from_entry():
     now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
     result = validate_entry_gate(
         'ENTRY: 100.0',
         now - timedelta(minutes=55),
         110.0,
         max_entry_deviation_pct=0.03,
-        no_entry_max_age_seconds=300,
         now=now,
     )
 
@@ -90,7 +88,6 @@ def test_grounded_semantic_entry_can_be_used_as_fallback():
         now - timedelta(minutes=30),
         61000,
         max_entry_deviation_pct=0.03,
-        no_entry_max_age_seconds=300,
         semantic_entry_low=60400,
         semantic_entry_high=60400,
         now=now,
@@ -100,32 +97,31 @@ def test_grounded_semantic_entry_can_be_used_as_fallback():
     assert result.entry_low == 60400
 
 
-def test_old_post_without_explicit_entry_is_research_only():
+def test_admitted_post_without_explicit_entry_uses_derived_plan_instead_of_second_age_gate():
     now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
     result = validate_entry_gate(
         'Buy MOVE and thank me later',
-        now - timedelta(minutes=20),
+        now - timedelta(minutes=55),
         0.01,
         max_entry_deviation_pct=0.03,
-        no_entry_max_age_seconds=300,
         now=now,
     )
 
-    assert result.passed is False
-    assert result.reason == 'stale_without_explicit_entry'
+    assert result.passed is True
+    assert result.reason == 'no_source_entry_use_derived_plan'
     assert result.entry_low is None
+    assert result.post_age_seconds == 3300
 
 
-def test_fresh_post_without_explicit_entry_can_still_execute():
+def test_recent_post_without_explicit_entry_has_same_entry_gate_behavior():
     now = datetime(2026, 8, 26, 12, 0, tzinfo=timezone.utc)
     result = validate_entry_gate(
         'Buy MOVE and thank me later',
         now - timedelta(minutes=2),
         0.01,
         max_entry_deviation_pct=0.03,
-        no_entry_max_age_seconds=300,
         now=now,
     )
 
     assert result.passed is True
-    assert result.reason == 'fresh_without_explicit_entry'
+    assert result.reason == 'no_source_entry_use_derived_plan'
