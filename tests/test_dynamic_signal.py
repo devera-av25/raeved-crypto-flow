@@ -32,7 +32,7 @@ def test_directional_call_can_be_tradeable_with_derived_plan_and_market_confirma
         event_type='directional_call', side='LONG', current_price=100.4,
         post_created_at=now - timedelta(minutes=10), plan_start_at=baseline_at,
         source_time_price=99.5, source_entry_kind='none', raeved_plan=plan,
-        bars=bars, max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
+        bars=bars, max_chase_pct=3, now=now,
     )
 
     assert assessment.source_score == 51.5
@@ -59,7 +59,7 @@ def test_derived_tp_hit_does_not_create_dead_zone_between_wait_and_execution():
         event_type='directional_call', side='LONG', current_price=101.0,
         post_created_at=now - timedelta(minutes=15), plan_start_at=baseline_at,
         source_time_price=98.0, source_entry_kind='none', raeved_plan=plan,
-        bars=bars, max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
+        bars=bars, max_chase_pct=3, now=now,
     )
 
     assert plan.targets_origin == 'derived_rr_1_2_3'
@@ -87,7 +87,7 @@ def test_market_analysis_is_research_only_even_when_price_moves_directionally():
         event_type='market_analysis', side='LONG', current_price=100.8,
         post_created_at=now - timedelta(minutes=5), plan_start_at=baseline_at,
         source_time_price=99.5, source_entry_kind='none', raeved_plan=plan,
-        bars=bars, max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
+        bars=bars, max_chase_pct=3, now=now,
     )
 
     assert assessment.viability.status == 'research_only'
@@ -112,7 +112,7 @@ def test_high_source_quality_does_not_override_bad_market_viability():
         event_type='new_trade_setup', side='LONG', current_price=96.8,
         post_created_at=now - timedelta(minutes=10), plan_start_at=baseline_at,
         source_time_price=100, source_entry_kind='explicit_entry', raeved_plan=plan,
-        bars=bars, max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
+        bars=bars, max_chase_pct=3, now=now,
     )
 
     assert assessment.source_gate_ok is True
@@ -137,7 +137,7 @@ def test_strong_market_does_not_erase_semantic_uncertainty_below_source_floor():
         event_type='directional_call', side='LONG', current_price=100.4,
         post_created_at=now - timedelta(minutes=8), plan_start_at=baseline_at,
         source_time_price=99.4, source_entry_kind='none', raeved_plan=plan,
-        bars=bars, max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
+        bars=bars, max_chase_pct=3, now=now,
     )
 
     assert assessment.viability_score >= 75
@@ -157,7 +157,7 @@ def test_lifecycle_update_never_becomes_candidate_even_with_high_source_score():
         event_type='position_closed', side='LONG', current_price=101,
         post_created_at=now - timedelta(seconds=30), plan_start_at=now,
         source_time_price=100, source_entry_kind='none', raeved_plan=plan,
-        bars=[], max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
+        bars=[], max_chase_pct=3, now=now,
     )
 
     assert assessment.viability.status == 'update_only'
@@ -183,7 +183,7 @@ def test_market_now_has_no_secondary_age_veto_after_threads_admission():
         event_type='new_trade_setup', side='LONG', current_price=100.4,
         post_created_at=post_at, plan_start_at=baseline_at,
         source_time_price=99.8, source_entry_kind='market_now', raeved_plan=plan,
-        bars=bars, max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
+        bars=bars, max_chase_pct=3, now=now,
     )
 
     assert assessment.viability.status != 'stale_market_call'
@@ -209,7 +209,7 @@ def test_market_now_does_not_expire_just_because_time_passes():
         event_type='new_trade_setup', side='LONG', current_price=100.4,
         post_created_at=post_at, plan_start_at=baseline_at,
         source_time_price=99.8, source_entry_kind='market_now', raeved_plan=plan,
-        bars=bars, max_chase_pct=3, no_entry_max_age_seconds=300, now=now,
+        bars=bars, max_chase_pct=3, now=now,
     )
 
     assert assessment.viability.status != 'stale_market_call'
