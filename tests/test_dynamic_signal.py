@@ -15,7 +15,7 @@ def _bar(open_time: datetime, open_price: float, high: float, low: float, close:
     }
 
 
-def test_directional_call_can_be_tradeable_with_derived_plan_and_market_confirmation():
+def test_directional_call_can_be_tradeable_with_adaptive_plan_and_market_confirmation():
     now = datetime(2026, 8, 27, 12, 20, tzinfo=timezone.utc)
     baseline_at = now - timedelta(minutes=2)
     bars = [
@@ -40,17 +40,20 @@ def test_directional_call_can_be_tradeable_with_derived_plan_and_market_confirma
     assert assessment.viability_score >= 75
     assert assessment.execution_ok is True
     assert assessment.viability.target_hits_gate_entry is False
+    assert assessment.raeved_plan is not None
+    assert assessment.raeved_plan.entry_origin == 'adaptive_market'
+    assert assessment.raeved_plan.entry_price == 100.4
     assert round(assessment.market_adjustment, 6) == round(assessment.viability_score - 51.5, 6)
 
 
-def test_derived_tp_hit_does_not_create_dead_zone_between_wait_and_execution():
+def test_adaptive_plan_replaces_old_derived_targets_instead_of_creating_a_dead_zone():
     now = datetime(2026, 8, 27, 12, 20, tzinfo=timezone.utc)
     baseline_at = now - timedelta(minutes=2)
     bars = [
         _bar(now - timedelta(minutes=5), 99.2, 99.5, 99.0, 99.3),
         _bar(now - timedelta(minutes=1), 100.5, 101.2, 100.4, 101.0),
     ]
-    plan = derive_raeved_plan(
+    reference = derive_raeved_plan(
         side='LONG', baseline_price=100, baseline_at=baseline_at, bars=[],
         entry_low=None, entry_high=None, entry_kind='none', targets=[], stop_loss=None,
     )
@@ -58,14 +61,17 @@ def test_derived_tp_hit_does_not_create_dead_zone_between_wait_and_execution():
         source_score=80, source_score_floor=50, viability_threshold=75,
         event_type='directional_call', side='LONG', current_price=101.0,
         post_created_at=now - timedelta(minutes=15), plan_start_at=baseline_at,
-        source_time_price=98.0, source_entry_kind='none', raeved_plan=plan,
+        source_time_price=98.0, source_entry_kind='none', raeved_plan=reference,
         bars=bars, max_chase_pct=3, now=now,
     )
 
-    assert plan.targets_origin == 'derived_rr_1_2_3'
-    assert assessment.viability.tp_hit_count >= 1
+    assert reference.targets_origin == 'derived_rr_1_2_3'
+    assert assessment.raeved_plan is not None
+    assert assessment.raeved_plan.entry_price == 101.0
+    assert assessment.raeved_plan.targets_origin == 'adaptive_rr_1_2_3'
+    assert assessment.viability.tp_hit_count == 0
     assert assessment.viability.target_hits_gate_entry is False
-    assert assessment.viability.status == 'moving_as_expected'
+    assert assessment.viability.status == 'entry_zone'
     assert assessment.viability_score >= 75
     assert assessment.execution_ok is True
 
