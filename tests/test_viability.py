@@ -243,3 +243,26 @@ def test_fresh_market_now_uses_source_time_price_as_reference():
     assert result.directional_move_pct == 0.5
     assert result.status == 'moving_as_expected'
     assert result.execution_ok is True
+
+
+def test_old_market_now_call_is_stale_even_if_price_returns_near_post_price():
+    now = datetime(2026, 8, 27, 12, 20, tzinfo=timezone.utc)
+    result = evaluate_signal_viability(
+        side='LONG',
+        event_type='new_trade_setup',
+        current_price=100.2,
+        post_created_at=now - timedelta(minutes=30),
+        entry_low=None,
+        entry_high=None,
+        entry_kind='market_now',
+        source_time_price=100,
+        targets=[],
+        stop_loss=None,
+        bars=[],
+        max_chase_pct=3,
+        no_entry_max_age_seconds=300,
+        now=now,
+    )
+
+    assert result.status == 'stale_market_call'
+    assert result.execution_ok is False
