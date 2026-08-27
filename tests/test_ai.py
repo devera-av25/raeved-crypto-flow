@@ -133,6 +133,57 @@ SL: 0.782769''')
     assert grounded.trade_plan.stop_loss == 0.782769
 
 
+def test_decimal_comma_entry_zone_targets_and_stop_are_grounded():
+    post = _post('$ARIA setup big long it again now entry 0,0476-0,0482 sl 0,03878 tp 0,0525')
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['ARIA'],
+        event_type='new_trade_setup',
+        direction='bullish',
+        trade_plan=TradePlanExtraction(
+            entry_low=0.0476,
+            entry_high=0.0482,
+            entry_kind='entry_zone',
+            targets=[0.0525],
+            stop_loss=0.03878,
+        ),
+    )
+
+    analysis = ground_analysis_assets(analysis, post)
+    grounded = ground_trade_plan(analysis, post)
+
+    assert grounded.trade_plan.entry_low == 0.0476
+    assert grounded.trade_plan.entry_high == 0.0482
+    assert grounded.trade_plan.entry_kind == 'entry_zone'
+    assert grounded.trade_plan.targets == [0.0525]
+    assert grounded.trade_plan.stop_loss == 0.03878
+
+
+def test_decimal_comma_short_plan_is_grounded():
+    post = _post('$TAC setup big short it again now entry 0,00437-0,00445 sl 0,00526 tp 0,0039')
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['TAC'],
+        event_type='new_trade_setup',
+        direction='bearish',
+        trade_plan=TradePlanExtraction(
+            entry_low=0.00437,
+            entry_high=0.00445,
+            entry_kind='entry_zone',
+            targets=[0.0039],
+            stop_loss=0.00526,
+        ),
+    )
+
+    analysis = ground_analysis_assets(analysis, post)
+    grounded = ground_trade_plan(analysis, post)
+
+    assert grounded.trade_plan.entry_low == 0.00437
+    assert grounded.trade_plan.entry_high == 0.00445
+    assert grounded.trade_plan.targets == [0.0039]
+    assert grounded.trade_plan.stop_loss == 0.00526
+
+
 def test_market_now_trade_plan_is_kept_without_inventing_numeric_entry():
     post = _post('LONG BTC NOW!')
     analysis = AIAnalysis(
