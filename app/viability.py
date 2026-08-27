@@ -190,11 +190,8 @@ def evaluate_signal_viability(
 ) -> SignalViability:
     """Evaluate whether an already-published futures signal is useful *now*.
 
-    ``target_hits_gate_entry`` distinguishes source-authored take-profit levels
-    from Raeved's synthetic 1R/2R/3R research targets. Source targets are hard
-    evidence that the original opportunity has progressed; derived targets are
-    reference/risk-management levels only and must not prevent a candidate from
-    becoming executable after the market starts confirming it.
+    Source-authored TP hits gate lateness. Raeved-derived 1R/2R/3R targets stay
+    visible as research/risk references but are advisory for entry eligibility.
     """
 
     now = _utc(now or datetime.now(timezone.utc))
@@ -375,7 +372,17 @@ def evaluate_signal_viability(
         status = 'moving_as_expected'
         label = 'STILL VIABLE · MOVING WITH SIGNAL'
         execution_ok = momentum != 'opposing'
-        score = 78.0 if momentum == 'supportive' else 68.0 if execution_ok else 48.0
+        if momentum == 'supportive':
+            score = 78.0
+        elif momentum == 'recovering':
+            # 1m + 5m have both turned in the signal direction while 15m still
+            # reflects the older adverse trend. This is exactly the transition a
+            # continuously monitored candidate should be able to act on.
+            score = 76.0
+        elif execution_ok:
+            score = 68.0
+        else:
+            score = 48.0
         reason = f'Price is {directional_move:.2f}% beyond the effective entry in the intended direction but has not exceeded the chase tolerance.'
     else:
         adverse = abs(directional_move or 0.0)
