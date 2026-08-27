@@ -62,7 +62,12 @@ def _asset_to_symbol(asset: str) -> str | None:
 
 
 class SignalEngine:
-    """Deterministic futures scoring. AI classifies; code decides LONG/SHORT."""
+    """Score how confidently Raeved understood the source's directional intent.
+
+    This fixed source score is intentionally separate from plan completeness and
+    from live market viability. Entry/TP/SL may all be absent without forcing a
+    low score when asset, direction and trade intent are nevertheless clear.
+    """
 
     def __init__(self, min_score: float):
         self.min_score = min_score
@@ -70,11 +75,16 @@ class SignalEngine:
     def build(self, post_id: str, username: str, analysis: AIAnalysis) -> list[Signal]:
         if not analysis.relevant or not analysis.assets:
             return []
+
+        # Confidence and directional/actionability interpretation dominate the
+        # immutable source score. Risk here means semantic ambiguity, not missing
+        # plan fields; those are represented separately by plan completeness and
+        # filled deterministically by Raeved when needed.
         score = 100 * (
-            0.30 * analysis.confidence
-            + 0.25 * analysis.impact
-            + 0.20 * analysis.urgency
-            + 0.25 * (1 - analysis.risk)
+            0.45 * analysis.confidence
+            + 0.30 * analysis.impact
+            + 0.15 * analysis.urgency
+            + 0.10 * (1 - analysis.risk)
         )
         if analysis.requires_verification:
             score *= 0.75
