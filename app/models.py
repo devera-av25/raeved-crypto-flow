@@ -122,8 +122,8 @@ class RuntimeSettingsUpdate(BaseModel):
     paper_leverage: float | None = Field(default=None, ge=1, le=20)
     threads_poll_seconds: int | None = Field(default=None, ge=5, le=3600)
     threads_fetch_limit: int | None = Field(default=None, ge=1, le=50)
+    # Sole post-age freshness gate for both ingestion and execution consideration.
     threads_max_post_age_seconds: int | None = Field(default=None, ge=0, le=86400)
     threads_watchlist: list[str] | None = None
     analytics_snapshot_seconds: int | None = Field(default=None, ge=5, le=300)
     entry_max_deviation_pct: float | None = Field(default=None, ge=0, le=0.25)
-    no_entry_max_age_seconds: int | None = Field(default=None, ge=0, le=86400)
