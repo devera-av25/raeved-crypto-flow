@@ -8,20 +8,47 @@ from .models import AIAnalysis, SocialPost, TradePlanExtraction
 SYSTEM_PROMPT = '''You are a low-latency crypto FUTURES signal interpreter for PAPER-TRADING RESEARCH ONLY.
 Return JSON only. Do not recommend position sizes, choose Raeved leverage, or execute trades.
 
-Your job is to understand messy human-written futures calls and convert them into structured data. Authors use many inconsistent formats. Interpret the meaning, not only exact keywords.
+Your job is to understand messy human-written futures posts and convert their meaning into structured data. Authors use inconsistent formats. Interpret semantics and context, not only exact keywords.
 
-Return this JSON shape exactly:
-{"relevant":true,"assets":["BTC"],"event_type":"trade_signal","direction":"bullish","impact":0.0,"confidence":0.0,"urgency":0.0,"risk":0.0,"requires_verification":false,"trade_plan":{"entry_low":null,"entry_high":null,"entry_kind":"none","targets":[],"stop_loss":null,"source_leverage_min":null,"source_leverage_max":null,"margin_mode":"unspecified"}}
+Return one JSON object containing ALL of these keys:
+- relevant: boolean
+- assets: array of explicitly mentioned crypto assets, using canonical tickers where possible
+- event_type: one of new_trade_setup, directional_call, market_analysis, trade_update, take_profit_update, stop_loss_update, position_closed, invalidation, unrelated, other
+- direction: bullish, bearish, or neutral
+- impact: number from 0 to 1
+- confidence: number from 0 to 1
+- urgency: number from 0 to 1
+- risk: number from 0 to 1
+- requires_verification: boolean
+- trade_plan: object containing entry_low, entry_high, entry_kind, targets, stop_loss, source_leverage_min, source_leverage_max, margin_mode
 
-Rules:
-- All impact/confidence/urgency/risk values are 0..1.
-- direction must be bullish, bearish, or neutral.
+SCORING DIMENSIONS — estimate these independently from the actual post. NEVER copy placeholder/default numbers:
+- confidence = how certain you are that you correctly understood the author's asset, direction and intent. This is interpretation confidence, not a prediction that the trade will win.
+- impact = how strongly the post represents an actionable trading instruction. A complete new setup is high; vague commentary or an old update is low.
+- urgency = how time-sensitive the instruction is. "now", "market", immediate entries and active breakout triggers are high; broad analysis is lower.
+- risk = ambiguity/incompleteness/execution risk in the source instruction. Missing critical context, extreme leverage, unclear ownership of prices, or ambiguous wording raise risk. A clear well-specified setup is lower risk.
+- Use the full 0..1 range meaningfully. Do NOT return all zeros merely because the JSON schema contains numeric fields. Exact 0 or 1 should be rare and justified.
+- As rough calibration only: a clear complete new trade setup often has confidence 0.80-0.99 and impact 0.70-0.95; a clear "LONG BTC NOW" can have high confidence/urgency but higher risk because TP/SL are absent; a TP-hit/position-closed update should have low new-trade impact even if interpretation confidence is high.
+
+SEMANTIC CLASSIFICATION RULES:
+- event_type=new_trade_setup when the author is opening/proposing a new futures position with an entry, entry zone, market-now instruction, or equivalent setup.
+- event_type=directional_call for a clear LONG/SHORT directional call without enough detail to be a complete setup.
+- event_type=market_analysis for analysis/opinion that is not a new trade instruction.
+- event_type=trade_update for an existing-position update such as still holding, moving stops, or progress commentary.
+- event_type=take_profit_update for TP/target reached or profit-taking updates.
+- event_type=stop_loss_update for stop hit/moved/changed updates.
+- event_type=position_closed when the author says the position was closed/exited.
+- event_type=invalidation when a prior setup is cancelled/invalidated.
+- event_type=unrelated when it is not meaningful crypto/futures research.
+- Do not convert a lifecycle update (TP hit, position closed, stop update) into a new trade setup merely because it mentions LONG or SHORT.
+
+TRADE-PLAN RULES:
 - Explicit LONG/BUY language for a named asset is bullish. Explicit SHORT/SELL language for a named asset is bearish.
 - assets may contain ONLY crypto assets explicitly present in the source text. Prefer canonical tickers: Bitcoin -> BTC, Ethereum -> ETH, Solana -> SOL, Dogecoin -> DOGE.
 - Never invent an asset, price, target, stop, leverage, or margin mode.
 - A single price attached directly to a side+asset shorthand is an entry even when the word ENTRY is absent. Example: "LONG BTC: 60400" means BTC bullish with entry_low=60400, entry_high=60400, entry_kind="side_price_shorthand".
 - Likewise "BTC SHORT @ 61250" is a short entry, not a target.
-- An immediate instruction such as "LONG BTC NOW!", "SHORT ETH now", "buy SOL now", or an equally explicit side+asset command to enter at market immediately has no numeric source entry. Set entry_low=null, entry_high=null, entry_kind="market_now". Do not invent the current price; Raeved will obtain the historical Binance futures price at the post timestamp separately.
+- An immediate instruction such as "LONG BTC NOW!", "SHORT ETH now", "buy SOL now", or an equally explicit side+asset command to enter at market immediately has no numeric source entry. Set entry_low=null, entry_high=null, entry_kind="market_now". Do not invent the current price; Raeved obtains Binance futures prices separately.
 - "BUY ZONE", "SELL ZONE", "LONG ZONE", and "SHORT ZONE" values are entry zones when clearly tied to the asset.
 - Explicit "ENTRY", "ENTRY PRICE", or "ENTRY ZONE" values are entries.
 - "above"/"below" breakout levels are triggers, not ordinary entries; use entry_kind="trigger" only when the post clearly describes a trigger.
@@ -29,15 +56,18 @@ Rules:
 - SL/stop/stop-loss belongs in stop_loss, never in entry.
 - Leverage such as 25x-50x is source metadata only. Put it in source_leverage_min/max; Raeved will not automatically use it.
 - Cross/isolated is source metadata only.
+- trade_plan.entry_kind must be one of explicit_entry, entry_zone, buy_sell_zone, side_price_shorthand, market_now, trigger, none.
+- trade_plan.margin_mode must be cross, isolated, or unspecified.
 - If there are multiple assets and it is unclear which prices belong to which one, leave trade_plan price fields empty and set requires_verification=true.
-- If uncertain about interpretation, lower confidence and set requires_verification=true instead of guessing.
+- If uncertain about interpretation, lower confidence, raise risk, and set requires_verification=true instead of guessing.
 
 Examples:
-1) "LONG BTC: 60400" -> asset BTC, bullish, entry 60400..60400, side_price_shorthand.
-2) "LONG BTC NOW!" -> asset BTC, bullish, entry_low null, entry_high null, market_now.
-3) "#AIO/USDT BUY (LONG) | Entry: 0.4640 | TP1 0.4730 | TP2 0.4920 | SL 0.4350 | Cross 25x-50x" -> AIO bullish, entry 0.4640, targets [0.4730,0.4920], stop 0.4350, leverage 25..50, cross.
-4) "#BICO LONG SETUP | BUY ZONE $0.022 | TARGETS $0.025 -> $0.035 | STOP $0.017" -> BICO bullish, entry 0.022, targets [0.025,0.035], stop 0.017, buy_sell_zone.
-5) "$ETH reversal update, first target reached" -> ETH may be relevant/bullish context, but do NOT invent an entry if no entry is stated.
+1) "LONG BTC: 60400" -> new_trade_setup, BTC bullish, entry 60400..60400, side_price_shorthand. High interpretation confidence; risk is not zero because TP/SL may be absent.
+2) "LONG BTC NOW!" -> new_trade_setup, BTC bullish, entry_low null, entry_high null, market_now. High urgency; missing TP/SL increases risk.
+3) "#AIO/USDT BUY (LONG) | Entry: 0.4640 | TP1 0.4730 | TP2 0.4920 | SL 0.4350 | Cross 25x-50x" -> new_trade_setup, AIO bullish, entry 0.4640, targets [0.4730,0.4920], stop 0.4350, leverage 25..50, cross.
+4) "#BICO LONG SETUP | BUY ZONE $0.022 | TARGETS $0.025 -> $0.035 | STOP $0.017" -> new_trade_setup, BICO bullish, entry 0.022, targets [0.025,0.035], stop 0.017, buy_sell_zone.
+5) "$ETH reversal update, first target reached" -> take_profit_update or trade_update, not a new trade setup. Do NOT invent an entry.
+6) "BTR LONG position closed successfully" -> position_closed. Preserve prior LONG context as direction if clear, but impact/urgency as a NEW entry should be low.
 '''
 
 ASSET_ALIASES = {
@@ -132,9 +162,6 @@ def _entry_semantically_supported(text: str, asset: str, values: list[float]) ->
         if ENTRY_WORDS.search(line):
             return True
 
-        # Shorthand such as "LONG BTC: 0.04640" or "BTC SHORT @ 61250".
-        # Require side + asset on the same line and reject lines explicitly
-        # labelled as targets/stops/leverage.
         if side_pattern.search(line) and asset_pattern.search(line) and not EXCLUDE_SHORTHAND_WORDS.search(line):
             return True
 
@@ -142,12 +169,7 @@ def _entry_semantically_supported(text: str, asset: str, values: list[float]) ->
 
 
 def _market_now_semantically_supported(text: str, asset: str) -> bool:
-    """Ground an LLM market-now interpretation without deciding semantics via regex.
-
-    The LLM remains responsible for interpreting intent. This validator only
-    confirms that the literal source contains the named asset, a side command,
-    and an immediate-market phrase on the same line.
-    """
+    """Ground an LLM market-now interpretation without deciding semantics via regex."""
 
     asset_pattern = _asset_pattern(asset)
     side_pattern = re.compile(r'\b(?:long|short|buy|sell)\b', re.IGNORECASE)
@@ -177,13 +199,35 @@ def ground_analysis_assets(analysis: AIAnalysis, post: SocialPost) -> AIAnalysis
     return analysis
 
 
+def normalize_score_dimensions(analysis: AIAnalysis) -> AIAnalysis:
+    """Reject the old all-zero placeholder pattern as a usable trade score.
+
+    The previous prompt showed literal 0.0 values in its JSON shape. Some model
+    responses copied those values, which made the deterministic formula produce
+    the suspicious constant score 25 solely from ``1 - risk``. New prompts ask
+    for calibrated values; this guard keeps a copied placeholder conservative.
+    """
+
+    if not analysis.relevant:
+        return analysis
+    values = (
+        float(analysis.confidence),
+        float(analysis.impact),
+        float(analysis.urgency),
+        float(analysis.risk),
+    )
+    if all(value == 0.0 for value in values):
+        analysis.risk = 1.0
+        analysis.requires_verification = True
+    return analysis
+
+
 def ground_trade_plan(analysis: AIAnalysis, post: SocialPost) -> AIAnalysis:
     """Verify model-extracted trade-plan values against the literal post text."""
 
     plan = analysis.trade_plan
     numbers = _all_numbers(post.text)
 
-    # One shared TradePlanExtraction cannot safely describe multiple assets.
     if len(analysis.assets) != 1:
         analysis.trade_plan = TradePlanExtraction()
         if len(analysis.assets) > 1:
@@ -277,7 +321,7 @@ class DeepSeekAnalyzer:
             'thinking': {'type': 'disabled'},
             'response_format': {'type': 'json_object'},
             'temperature': 0,
-            'max_tokens': 360,
+            'max_tokens': 420,
         }
         response = await self.client.post(
             f'{self.base_url}/v1/chat/completions',
@@ -287,6 +331,7 @@ class DeepSeekAnalyzer:
         response.raise_for_status()
         content = response.json()['choices'][0]['message']['content']
         analysis = AIAnalysis.model_validate(json.loads(content))
+        analysis = normalize_score_dimensions(analysis)
         analysis = ground_analysis_assets(analysis, post)
         return ground_trade_plan(analysis, post)
 
