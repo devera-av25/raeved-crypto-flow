@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import httpx
 import pytest
 
@@ -65,6 +67,75 @@ async def test_refresh_price_replaces_cached_futures_mark_price():
     assert first is not None and first.price == 100.0
     assert second is not None and second.price == 101.5
     assert feed.get('btcusdt').price == 101.5
+
+
+@pytest.mark.asyncio
+async def test_historical_price_uses_latest_aggregate_trade_before_post_time():
+    post_time = datetime(2026, 8, 27, 0, 0, 5, tzinfo=timezone.utc)
+    target_ms = int(post_time.timestamp() * 1000)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == '/fapi/v1/aggTrades'
+        assert request.url.params['symbol'] == 'BTCUSDT'
+        assert int(request.url.params['endTime']) == target_ms
+        return httpx.Response(200, json=[
+            {'a': 1, 'p': '100.0', 'q': '1', 'f': 1, 'l': 1, 'T': target_ms - 900, 'm': False},
+            {'a': 2, 'p': '101.25', 'q': '1', 'f': 2, 'l': 2, 'T': target_ms - 125, 'm': False},
+        ])
+
+    feed = BinanceFuturesPriceFeed(
+        'wss://fstream.binance.com/ws',
+        [],
+        rest_base='https://fapi.binance.com',
+    )
+    await feed.client.aclose()
+    feed.client = httpx.AsyncClient(
+        base_url='https://fapi.binance.com',
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        snap, method = await feed.historical_price('BTCUSDT', post_time)
+    finally:
+        await feed.close()
+
+    assert snap is not None
+    assert snap.price == 101.25
+    assert snap.event_time == datetime.fromtimestamp((target_ms - 125) / 1000, tz=timezone.utc)
+    assert method == 'agg_trade_at_or_before_post'
+
+
+@pytest.mark.asyncio
+async def test_historical_price_falls_back_to_mark_kline_open():
+    post_time = datetime(2026, 8, 27, 0, 0, 45, tzinfo=timezone.utc)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == '/fapi/v1/aggTrades':
+            return httpx.Response(200, json=[])
+        assert request.url.path == '/fapi/v1/markPriceKlines'
+        return httpx.Response(200, json=[
+            [1787788800000, '99.50', '101.0', '99.0', '100.25', '0', 1787788859999],
+        ])
+
+    feed = BinanceFuturesPriceFeed(
+        'wss://fstream.binance.com/ws',
+        [],
+        rest_base='https://fapi.binance.com',
+    )
+    await feed.client.aclose()
+    feed.client = httpx.AsyncClient(
+        base_url='https://fapi.binance.com',
+        transport=httpx.MockTransport(handler),
+    )
+
+    try:
+        snap, method = await feed.historical_price('BTCUSDT', post_time)
+    finally:
+        await feed.close()
+
+    assert snap is not None
+    assert snap.price == 99.50
+    assert method == 'mark_1m_open'
 
 
 @pytest.mark.asyncio
