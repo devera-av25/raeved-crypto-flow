@@ -151,7 +151,7 @@ async def test_mark_price_klines_are_parsed_and_briefly_cached():
         assert request.url.path == '/fapi/v1/markPriceKlines'
         assert request.url.params['symbol'] == 'BTCUSDT'
         assert request.url.params['interval'] == '1m'
-        assert int(request.url.params['limit']) == 1500
+        assert int(request.url.params['limit']) == 5
         return httpx.Response(200, json=[
             [open_ms, '100', '102', '99', '101', '0', open_ms + 59999],
             [open_ms + 60000, '101', '103', '100', '102', '0', open_ms + 119999],
