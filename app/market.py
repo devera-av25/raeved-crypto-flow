@@ -126,14 +126,10 @@ class BinanceFuturesPriceFeed:
         target = target.astimezone(timezone.utc)
         now = datetime.now(timezone.utc)
         if target > now:
-            # Small publisher/host clock skew is common. Never request future
-            # historical data; clamp it to the current public market time.
             target = now
         target_ms = int(target.timestamp() * 1000)
 
         try:
-            # A five-second lookback is normally enough for active USD-M
-            # contracts while keeping the response small even for BTC/ETH.
             response = await self.client.get(
                 '/fapi/v1/aggTrades',
                 params={
@@ -235,6 +231,8 @@ class BinanceFuturesPriceFeed:
         effective_start = max(start_dt, history_floor)
         start_ms = int(effective_start.timestamp() * 1000)
         end_ms = int(end_dt.timestamp() * 1000)
+        span_minutes = max(1, int((end_dt - effective_start).total_seconds() / 60.0) + 2)
+        request_limit = min(1500, span_minutes)
         key = symbol.lower()
 
         loop = asyncio.get_running_loop()
@@ -259,7 +257,7 @@ class BinanceFuturesPriceFeed:
                     'interval': '1m',
                     'startTime': start_ms,
                     'endTime': end_ms,
-                    'limit': 1500,
+                    'limit': request_limit,
                 },
             )
             if response.status_code in {400, 404}:
