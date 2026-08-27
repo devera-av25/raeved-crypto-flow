@@ -120,13 +120,13 @@ def evaluate_dynamic_signal(
     side: str,
     current_price: float | None,
     post_created_at,
-    plan_start_at,
     source_time_price: float | None,
     source_entry_kind: str,
     raeved_plan: RaevedDerivedPlan | None,
     bars: list[dict] | None,
     max_chase_pct: float,
     no_entry_max_age_seconds: int,
+    plan_start_at=None,
     now=None,
     history_truncated: bool = False,
 ) -> DynamicSignalAssessment:
@@ -144,7 +144,8 @@ def evaluate_dynamic_signal(
     plan = raeved_plan
     now_dt = _utc(now or datetime.now(timezone.utc))
     post_dt = _utc(post_created_at)
-    plan_dt = _utc(plan_start_at or post_dt)
+    inferred_plan_start = plan_start_at or (plan.plan_created_at if plan else None) or post_dt
+    plan_dt = _utc(inferred_plan_start)
 
     fully_source_authored = bool(
         plan
