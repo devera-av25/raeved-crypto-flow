@@ -12,12 +12,18 @@ log = logging.getLogger(__name__)
 
 
 class BinanceFuturesPriceFeed:
-    """Read-only Binance USD-M Futures mark prices with dynamic discovery.
+    """Read-only Binance USD-M Futures market data with dynamic discovery.
 
     Configured symbols stream continuously over the public mark-price WebSocket.
     Dynamic contracts are verified through the public premium-index endpoint.
     Outcome sampling can explicitly refresh a mark price through REST so a
     stalled WebSocket cannot silently turn every reaction into 0.00%.
+
+    Historical source-time references use the nearest public USD-M aggregate
+    trade at or immediately before the Threads timestamp, with a one-minute
+    mark-price kline open as a conservative fallback when no nearby trade is
+    available. Historical references are research metadata; they are never
+    treated as an executable fill obtained by Raeved.
     """
 
     def __init__(
@@ -91,6 +97,105 @@ class BinanceFuturesPriceFeed:
         )
         self.latest[key] = snap
         return snap
+
+    async def historical_price(
+        self,
+        symbol: str,
+        at: datetime,
+    ) -> tuple[MarketSnapshot | None, str | None]:
+        """Return a source-time USD-M futures price reference.
+
+        Preference order:
+        1. latest aggregate trade at/before the requested timestamp within a
+           short lookback window (closest practical public execution reference);
+        2. open of the containing one-minute mark-price kline, which avoids
+           looking ahead beyond the post timestamp.
+
+        The returned method string is persisted so the UI/research layer can be
+        explicit about how the historical reference was obtained.
+        """
+
+        target = at
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        target = target.astimezone(timezone.utc)
+        now = datetime.now(timezone.utc)
+        if target > now:
+            # Small publisher/host clock skew is common. Never request future
+            # historical data; clamp it to the current public market time.
+            target = now
+        target_ms = int(target.timestamp() * 1000)
+
+        try:
+            # A five-second lookback is normally enough for active USD-M
+            # contracts while keeping the response small even for BTC/ETH.
+            response = await self.client.get(
+                '/fapi/v1/aggTrades',
+                params={
+                    'symbol': symbol.upper(),
+                    'startTime': max(0, target_ms - 5000),
+                    'endTime': target_ms,
+                    'limit': 1000,
+                },
+            )
+            if response.status_code in {400, 404}:
+                return None, None
+            response.raise_for_status()
+            payload = response.json()
+            candidates = []
+            if isinstance(payload, list):
+                for item in payload:
+                    try:
+                        trade_ms = int(item['T'])
+                        price = float(item['p'])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if price > 0 and trade_ms <= target_ms:
+                        candidates.append((trade_ms, price))
+            if candidates:
+                trade_ms, price = max(candidates, key=lambda item: item[0])
+                return (
+                    MarketSnapshot(
+                        symbol=symbol.upper(),
+                        price=price,
+                        event_time=datetime.fromtimestamp(trade_ms / 1000, tz=timezone.utc),
+                    ),
+                    'agg_trade_at_or_before_post',
+                )
+
+            minute_start_ms = (target_ms // 60000) * 60000
+            response = await self.client.get(
+                '/fapi/v1/markPriceKlines',
+                params={
+                    'symbol': symbol.upper(),
+                    'interval': '1m',
+                    'startTime': minute_start_ms,
+                    'endTime': minute_start_ms + 59999,
+                    'limit': 1,
+                },
+            )
+            if response.status_code in {400, 404}:
+                return None, None
+            response.raise_for_status()
+            klines = response.json()
+            if not isinstance(klines, list) or not klines:
+                return None, None
+            row = klines[0]
+            open_ms = int(row[0])
+            open_price = float(row[1])
+            if open_price <= 0:
+                return None, None
+            return (
+                MarketSnapshot(
+                    symbol=symbol.upper(),
+                    price=open_price,
+                    event_time=datetime.fromtimestamp(open_ms / 1000, tz=timezone.utc),
+                ),
+                'mark_1m_open',
+            )
+        except (httpx.HTTPError, IndexError, TypeError, ValueError):
+            log.exception('Historical Binance USD-M price lookup failed for %s', symbol.upper())
+            return None, None
 
     async def ensure_price(self, symbol: str) -> MarketSnapshot | None:
         """Resolve a USD-M contract and guarantee a reasonably fresh baseline."""
