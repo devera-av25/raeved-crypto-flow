@@ -132,9 +132,14 @@ def evaluate_dynamic_signal(
 
     Source-authored TPs are authoritative for lateness. Raeved-derived 1R/2R/3R
     targets remain visible for risk/research, but crossing them does not hard-cap
-    V or prevent a candidate from becoming executable. Otherwise a signal with
-    no source plan can jump directly from "wait" to "TP hit" as soon as market
-    confirmation arrives, which defeats the purpose of the derived baseline.
+    V or prevent a candidate from becoming executable.
+
+    A source ``market_now`` instruction is freshness-gated at *discovery time*.
+    If Raeved discovered it within ``no_entry_max_age_seconds``, the detection
+    baseline is accepted and subsequent candidate decisions are driven by market
+    movement. We do not later turn the same accepted candidate stale simply
+    because wall-clock time passed. The wider research-window/candidate expiry
+    still limits how long it may remain active.
     """
 
     event_type = str(event_type or 'other')
@@ -196,15 +201,19 @@ def evaluate_dynamic_signal(
         )
 
     if source_entry_kind == 'market_now':
-        age_seconds = max(0.0, (now_dt - post_dt).total_seconds())
-        if age_seconds > max(0, int(no_entry_max_age_seconds)):
+        detection_delay_seconds = max(0.0, (plan_dt - post_dt).total_seconds())
+        if detection_delay_seconds > max(0, int(no_entry_max_age_seconds)):
             result = replace(
                 result,
                 status='stale_market_call',
-                label='STALE · MARKET-NOW CALL',
+                label='STALE · MARKET-NOW AT DETECTION',
                 execution_ok=False,
                 viability_score=10.0,
-                reason='The source explicitly said market/now, but that immediate-entry instruction has expired.',
+                reason=(
+                    'The source explicitly said market/now, but Raeved discovered '
+                    f'the post {detection_delay_seconds:.1f}s later, outside the '
+                    'allowed immediate-entry freshness window.'
+                ),
             )
 
     return _assessment(
