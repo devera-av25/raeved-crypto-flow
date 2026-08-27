@@ -1,6 +1,5 @@
 from functools import lru_cache
 
-from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -41,20 +40,12 @@ class Settings(BaseSettings):
     paper_leverage: float = 1.0
 
     entry_max_deviation_pct: float = 0.03
-    # Deprecated compatibility field for older callers. It is forcibly mirrored
-    # to THREADS_MAX_POST_AGE_SECONDS and is never an independent setting.
-    no_entry_max_age_seconds: int = 3600
 
     binance_futures_ws_base: str = 'wss://fstream.binance.com/ws'
     binance_futures_rest_base: str = 'https://fapi.binance.com'
     market_symbols: str = 'btcusdt,ethusdt,solusdt,bnbusdt,xrpusdt,dogeusdt'
 
     analytics_snapshot_seconds: int = 15
-
-    @model_validator(mode='after')
-    def _mirror_legacy_age_alias(self):
-        self.no_entry_max_age_seconds = int(self.threads_max_post_age_seconds)
-        return self
 
     @property
     def watchlist(self) -> list[str]:
