@@ -74,3 +74,4 @@ class ExecutionResult:
     status: ExecutionStatus
     reason: str
     trade_id: str | None = None
+    fill_price: float | None = None
