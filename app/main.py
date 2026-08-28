@@ -353,6 +353,9 @@ async def _evaluate_candidate_locked(signal_id: int) -> None:
             'indicators': assessment.indicators.model_dump(),
         },
         assessment.model_dump(),
+        decision_version=(
+            'research-v2-freqtrade-observation' if freqtrade.configured else 'research-v1'
+        ),
     )
 
     viability = assessment.viability
