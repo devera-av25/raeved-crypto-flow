@@ -26,12 +26,13 @@ def evaluate_raeved_position_overlap(
     symbol: str,
     side: str,
 ) -> PositionCoordination:
-    """Classify how a future external opportunity overlaps Raeved paper lots.
+    """Classify research overlap with Raeved paper lots.
 
-    This encodes the agreed rule for Freqtrade-originated opportunities:
-    absence of an equivalent Raeved position must not veto the technical trade.
-    Existing same-side exposure should be coordinated rather than blindly
-    doubled, while opposite or mixed exposure is an explicit conflict state.
+    Raeved paper/shadow positions are counterfactual research ledgers, so they
+    cannot create a hard collision in Freqtrade's executable ledger. Same-side,
+    opposite-side, and mixed paper exposure remain important coordination
+    metadata, but actual external eligibility is decided from Freqtrade's own
+    open-trade state.
     """
 
     symbol = str(symbol or '').upper()
@@ -53,31 +54,43 @@ def evaluate_raeved_position_overlap(
     if same and opposite:
         return PositionCoordination(
             state='mixed_raeved_exposure',
-            allow_new_external_position=False,
+            allow_new_external_position=True,
             same_direction_lots=same,
             opposing_lots=opposite,
-            reason='Raeved already carries both same-side and opposing signal lots for this contract.',
+            reason=(
+                'Research overlap: Raeved paper carries both same-side and opposing '
+                'lots. Preserve this as advisory conflict context; it is not an '
+                'executable Freqtrade collision.'
+            ),
         )
     if same:
         return PositionCoordination(
             state='same_direction_existing',
-            allow_new_external_position=False,
+            allow_new_external_position=True,
             same_direction_lots=same,
             opposing_lots=0,
-            reason='An equivalent Raeved position already exists; coordinate instead of blindly doubling exposure.',
+            reason=(
+                'Research overlap: an equivalent Raeved paper position exists. '
+                'Coordinate attribution/exposure analysis without treating the '
+                'paper ledger as an executable Freqtrade blocker.'
+            ),
         )
     if opposite:
         return PositionCoordination(
             state='opposing_position_conflict',
-            allow_new_external_position=False,
+            allow_new_external_position=True,
             same_direction_lots=0,
             opposing_lots=opposite,
-            reason='Raeved carries opposing exposure for this contract; use the conflict/reversal policy.',
+            reason=(
+                'Research overlap: Raeved paper carries opposing exposure. Record '
+                'the conflict for analysis, but only actual Freqtrade open-trade '
+                'state can hard-block an external entry.'
+            ),
         )
     return PositionCoordination(
         state='no_raeved_position',
         allow_new_external_position=True,
         same_direction_lots=0,
         opposing_lots=0,
-        reason='No equivalent Raeved position exists; an independent external opportunity remains eligible.',
+        reason='No Raeved paper position overlaps this independent external opportunity.',
     )
