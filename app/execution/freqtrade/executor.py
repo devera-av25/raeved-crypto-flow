@@ -126,7 +126,11 @@ class FreqtradeDryRunExecutor:
 
     async def _submit_pending(self, open_trades: list[FreqtradeOpenTrade]) -> None:
         by_tag = {t.enter_tag: t for t in open_trades if t.enter_tag}
-        intents = await self.journal.list_pending_intents(limit=200)
+        intents = sorted(
+            await self.journal.list_pending_intents(limit=200),
+            key=lambda item: str(item.get('created_at') or ''),
+        )
+        claimed_pairs: dict[str, str] = {}
         for intent in intents:
             if intent.get('state') not in {'authorized','failed_retriable','dryrun_submit_pending','dryrun_submitted'}: continue
             execution = await self.store.get(intent['id'])
@@ -139,15 +143,36 @@ class FreqtradeDryRunExecutor:
                 await self._set_ready_plan(intent['id'], stop, [float(x) for x in intent.get('targets') or []])
                 execution = await self.store.get(intent['id'])
             if not execution: continue
-            tag = execution['enter_tag']
+            tag = execution['enter_tag']; pair = execution['pair']
             if tag in by_tag:
-                await self._record_fill(intent, execution, by_tag[tag]); continue
-            if any(t.pair == execution['pair'] for t in open_trades):
+                await self._record_fill(intent, execution, by_tag[tag]); claimed_pairs[pair] = intent['id']; continue
+            if any(t.pair == pair for t in open_trades):
                 await self._conflict(intent, 'Freqtrade already has an open trade for this pair.'); continue
+            owner = claimed_pairs.get(pair)
+            if owner and owner != intent['id']:
+                if intent.get('state') == 'authorized':
+                    await self._conflict(
+                        intent,
+                        f'Another Raeved Freqtrade intent ({owner}) is already pending for {pair}; '
+                        'Freqtrade permits only one open trade per pair.',
+                    )
+                continue
+            claimed_pairs[pair] = intent['id']
             last = _dt(execution.get('last_submission_at'))
             if last and datetime.now(timezone.utc)-last < timedelta(seconds=self.retry_delay): continue
-            if int(execution.get('submission_attempts') or 0) >= self.max_attempts:
-                await self._terminal(intent, 'dryrun-submit-attempt-limit'); continue
+            attempts = int(execution.get('submission_attempts') or 0)
+            if attempts >= self.max_attempts:
+                previous_error = str(execution.get('last_error') or '').strip()
+                detail = f'dryrun-submit-attempt-limit after {attempts}/{self.max_attempts} attempts'
+                if previous_error:
+                    detail += f': {previous_error}'
+                await self._terminal(
+                    intent,
+                    'dryrun-submit-attempt-limit',
+                    detail=detail,
+                    attempts=attempts,
+                )
+                continue
             state = intent['state']
             if state in {'authorized','failed_retriable'}:
                 ok = await self.journal.transition_intent(intent['id'], expected_state=state, new_state='dryrun_submit_pending', reason='dryrun-submit-prepared')
@@ -156,7 +181,7 @@ class FreqtradeDryRunExecutor:
             try:
                 reason = self._config_block_reason(await self.client.show_config() or {})
                 if reason: raise FreqtradeClientError(reason)
-                trade = await self.client.force_enter_dryrun(pair=execution['pair'], side=execution['side'],
+                trade = await self.client.force_enter_dryrun(pair=pair, side=execution['side'],
                     stake_amount=float(execution['stake_usdt']), leverage=float(execution['leverage']), entry_tag=tag)
                 if trade and trade.trade_id:
                     await self._mark_submitted_and_fill(intent['id'], trade, execution)
@@ -230,11 +255,20 @@ class FreqtradeDryRunExecutor:
             await self.journal.transition_intent(intent['id'], expected_state=intent['state'], new_state='conflicted', reason=reason)
         await self.store.error(intent['id'], reason, status='conflicted')
 
-    async def _terminal(self, intent: dict, reason: str) -> None:
+    async def _terminal(self, intent: dict, reason: str, *, detail: str | None = None,
+                        attempts: int | None = None) -> None:
         state = intent['state']
+        payload = {}
+        if detail:
+            payload['error'] = detail
+        if attempts is not None:
+            payload['submission_attempts'] = int(attempts)
         if state in {'dryrun_submit_pending','dryrun_submitted','failed_retriable'}:
-            await self.journal.transition_intent(intent['id'], expected_state=state, new_state='failed_terminal', reason=reason)
-        await self.store.error(intent['id'], reason, status='failed_terminal')
+            await self.journal.transition_intent(
+                intent['id'], expected_state=state, new_state='failed_terminal',
+                reason=reason, payload=payload,
+            )
+        await self.store.error(intent['id'], detail or reason, status='failed_terminal')
 
     async def _intent(self, intent_id: str) -> dict | None:
         rows = await self.journal.list_intents(limit=500)
@@ -248,5 +282,5 @@ class FreqtradeDryRunExecutor:
         return {'enabled': self.enabled, 'ready': self.ready, 'last_error': self.last_error,
                 'last_run_at': self.last_run_at.isoformat() if self.last_run_at else None,
                 'risk_budget_usdt': self.risk_budget, 'max_stake_usdt': self.max_stake,
-                'max_concurrent_trades': self.max_concurrent, 'open_trades': self.latest_trades,
-                'executions': self.latest_executions}
+                'max_concurrent_trades': self.max_concurrent, 'max_submit_attempts': self.max_attempts,
+                'open_trades': self.latest_trades, 'executions': self.latest_executions}
