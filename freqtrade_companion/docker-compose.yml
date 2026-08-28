@@ -1,0 +1,21 @@
+services:
+  freqtrade:
+    image: freqtradeorg/freqtrade:stable
+    restart: unless-stopped
+    container_name: raeved-freqtrade-observer
+    volumes:
+      - ./user_data:/freqtrade/user_data
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      FREQTRADE__API_SERVER__USERNAME: ${FREQTRADE_USERNAME:?Set FREQTRADE_USERNAME in freqtrade_companion/.env}
+      FREQTRADE__API_SERVER__PASSWORD: ${FREQTRADE_PASSWORD:?Set FREQTRADE_PASSWORD in freqtrade_companion/.env}
+      FREQTRADE__API_SERVER__JWT_SECRET_KEY: ${FREQTRADE_JWT_SECRET_KEY:?Set FREQTRADE_JWT_SECRET_KEY in freqtrade_companion/.env}
+      FREQTRADE__API_SERVER__WS_TOKEN: ${FREQTRADE_WS_TOKEN:?Set FREQTRADE_WS_TOKEN in freqtrade_companion/.env}
+      RAEVED_FREQTRADE_OBSERVATION_ONLY: "true"
+    command: >
+      trade
+      --logfile /freqtrade/user_data/logs/raeved-observer.log
+      --db-url sqlite:////freqtrade/user_data/tradesv3.observer.sqlite
+      --config /freqtrade/user_data/config.observer.json
+      --strategy RaevedTechnicalObserver
