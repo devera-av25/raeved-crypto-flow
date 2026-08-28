@@ -2,7 +2,7 @@ from typing import Any
 
 import httpx
 
-from .models import FreqtradePairFrame
+from .models import FreqtradeOpenTrade, FreqtradePairFrame
 
 
 class FreqtradeClientError(RuntimeError):
@@ -78,6 +78,25 @@ class FreqtradeClient:
         if not isinstance(payload, dict):
             return []
         return [str(value) for value in payload.get('whitelist') or []]
+
+    async def status(self) -> list[FreqtradeOpenTrade]:
+        """Return the bot's actual open-trade ledger from the read-only /status API."""
+        payload = await self._get('/status')
+        if isinstance(payload, dict):
+            raw_trades = payload.get('trades') or payload.get('data') or []
+        elif isinstance(payload, list):
+            raw_trades = payload
+        else:
+            raw_trades = []
+
+        trades: list[FreqtradeOpenTrade] = []
+        for item in raw_trades:
+            if not isinstance(item, dict):
+                continue
+            trade = FreqtradeOpenTrade.from_api(item)
+            if trade.pair and trade.is_open:
+                trades.append(trade)
+        return trades
 
     async def pair_candles(self, pair: str, timeframe: str, *, limit: int = 3) -> FreqtradePairFrame:
         payload = await self._get(
