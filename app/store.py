@@ -30,6 +30,38 @@ class Store:
             await db.execute('PRAGMA journal_mode=WAL')
             await db.execute('PRAGMA synchronous=NORMAL')
             await db.execute('PRAGMA busy_timeout=15000')
+
+            # Raeved historically used the generic table name `trades` for its
+            # paper fills. Freqtrade also owns a completely different `trades`
+            # table, so a shared SQLite file is only safe after moving Raeved's
+            # legacy table out of Freqtrade's namespace. Detect the legacy table
+            # by schema rather than by name alone so a real Freqtrade table is
+            # never renamed on subsequent starts.
+            existing_tables = {
+                row[0]
+                for row in await (await db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )).fetchall()
+            }
+            if 'trades' in existing_tables:
+                trade_columns = {
+                    row[1]
+                    for row in await (await db.execute('PRAGMA table_info(trades)')).fetchall()
+                }
+                legacy_raeved_columns = {
+                    'id', 'signal_post_id', 'symbol', 'side', 'quantity',
+                    'signal_price', 'fill_price', 'fee_usdt', 'notional_usdt', 'created_at',
+                }
+                if legacy_raeved_columns.issubset(trade_columns):
+                    if 'paper_trades' in existing_tables:
+                        raise RuntimeError(
+                            'Both legacy Raeved trades and paper_trades exist; refusing an ambiguous migration.'
+                        )
+                    await db.execute('ALTER TABLE trades RENAME TO paper_trades')
+                    await db.execute('DROP INDEX IF EXISTS idx_trades_created_at')
+                    existing_tables.discard('trades')
+                    existing_tables.add('paper_trades')
+
             await db.executescript('''
                 CREATE TABLE IF NOT EXISTS posts (
                     id TEXT PRIMARY KEY,
@@ -78,7 +110,7 @@ class Store:
                     resolved_at TEXT,
                     updated_at TEXT NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS trades (
+                CREATE TABLE IF NOT EXISTS paper_trades (
                     id TEXT PRIMARY KEY,
                     signal_post_id TEXT NOT NULL,
                     symbol TEXT NOT NULL,
@@ -175,7 +207,7 @@ class Store:
                 CREATE INDEX IF NOT EXISTS idx_posts_detected_at ON posts(detected_at);
                 CREATE INDEX IF NOT EXISTS idx_signals_created_at ON signals(created_at);
                 CREATE INDEX IF NOT EXISTS idx_signals_username ON signals(username);
-                CREATE INDEX IF NOT EXISTS idx_trades_created_at ON trades(created_at);
+                CREATE INDEX IF NOT EXISTS idx_paper_trades_created_at ON paper_trades(created_at);
                 CREATE INDEX IF NOT EXISTS idx_exit_events_created_at ON paper_exit_events(created_at);
                 CREATE INDEX IF NOT EXISTS idx_exit_events_parent_trade ON paper_exit_events(parent_trade_id);
                 CREATE INDEX IF NOT EXISTS idx_funding_events_time ON paper_funding_events(funding_time);
@@ -345,7 +377,7 @@ class Store:
     async def save_trade(self, trade: PaperTrade) -> None:
         async with aiosqlite.connect(self.path, timeout=15) as db:
             await db.execute(
-                'INSERT INTO trades VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'INSERT INTO paper_trades VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     trade.id,
                     trade.signal_post_id,
@@ -368,7 +400,7 @@ class Store:
             await db.execute('BEGIN IMMEDIATE')
             try:
                 await db.execute(
-                    'INSERT INTO trades VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    'INSERT INTO paper_trades VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     (
                         trade.id, trade.signal_post_id, trade.symbol, trade.side,
                         trade.quantity, trade.signal_price, trade.fill_price,
@@ -659,7 +691,7 @@ class Store:
             signals = [dict(r) for r in await (await db.execute(
                 'SELECT * FROM signals ORDER BY created_at DESC LIMIT ?', (limit,))).fetchall()]
             trades = [dict(r) for r in await (await db.execute(
-                'SELECT * FROM trades ORDER BY created_at DESC LIMIT ?', (limit,))).fetchall()]
+                'SELECT * FROM paper_trades ORDER BY created_at DESC LIMIT ?', (limit,))).fetchall()]
             exits = [dict(r) for r in await (await db.execute(
                 'SELECT * FROM paper_exit_events ORDER BY created_at DESC LIMIT ?', (limit,))).fetchall()]
         return {'posts': posts, 'signals': signals, 'trades': trades, 'exits': exits}
@@ -737,7 +769,7 @@ class Store:
             )).fetchall()]
 
             trades = [dict(r) for r in await (await db.execute(
-                'SELECT * FROM trades WHERE created_at >= ? ORDER BY created_at DESC',
+                'SELECT * FROM paper_trades WHERE created_at >= ? ORDER BY created_at DESC',
                 (cutoff_iso,),
             )).fetchall()]
             exits = [dict(r) for r in await (await db.execute(
