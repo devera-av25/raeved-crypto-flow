@@ -17,6 +17,7 @@ from .dashboard import dashboard_html
 from .derived_plan import derive_raeved_plan
 from .dynamic_signal import CANDIDATE_EVENT_TYPES, evaluate_dynamic_signal
 from .execution import ExecutionContext, ExecutionPolicy, ExecutionRouter, PaperExecutionAdapter, ShadowExecutionAdapter
+from .execution.freqtrade import FreqtradeClient, FreqtradeObservationService
 from .execution_plan import build_execution_plan
 from .market import BinanceFuturesPriceFeed
 from .models import RuntimeSettingsUpdate, SocialPost
@@ -59,6 +60,18 @@ execution_policy = ExecutionPolicy(
 execution_router = ExecutionRouter(
     PaperExecutionAdapter(paper, store),
     ShadowExecutionAdapter(store),
+)
+freqtrade = FreqtradeObservationService(
+    FreqtradeClient(
+        settings.freqtrade_api_base,
+        settings.freqtrade_username,
+        settings.freqtrade_password,
+        enabled=settings.freqtrade_observation_enabled,
+    ),
+    paper,
+    timeframe=settings.freqtrade_timeframe,
+    concurrency=settings.freqtrade_poll_concurrency,
+    minimum_stop_atr_multiple=settings.freqtrade_min_stop_atr_multiple,
 )
 
 if settings.threads_provider.strip().lower() == 'official':
@@ -362,6 +375,52 @@ async def _evaluate_candidate_locked(signal_id: int) -> None:
     if execution_plan is None or not execution_plan.valid:
         return
 
+    if freqtrade.configured:
+        freqtrade_assessment = await freqtrade.assess_raeved_plan(
+            symbol=signal.symbol,
+            side=candidate['call_side'],
+            planned_entry_price=execution_plan.entry_price,
+            planned_stop_loss=execution_plan.stop_loss,
+        )
+        candidate['freqtrade_assessment'] = freqtrade_assessment
+        await store.save_signal_decision(
+            signal_id,
+            signal.evidence.model_dump(mode='json'),
+            {
+                'symbol': signal.symbol,
+                'mark_price': snapshot.price,
+                'mark_time': snapshot.event_time.isoformat(),
+                'source_time_price': candidate.get('source_time_price'),
+                'baseline_price': candidate.get('baseline_price'),
+                'source_score': signal.score,
+                'indicators': assessment.indicators.model_dump(),
+                'freqtrade_assessment': freqtrade_assessment.model_dump(mode='json'),
+            },
+            {
+                **assessment.model_dump(),
+                'freqtrade_assessment': freqtrade_assessment.model_dump(mode='json'),
+            },
+            decision_version='research-v2-freqtrade-observation',
+        )
+        if freqtrade_assessment.alignment == 'adjust':
+            log.info(
+                'FREQTRADE adjustment proposal %s %s entry=%s stop=%s reason=%s',
+                candidate['call_side'],
+                signal.symbol,
+                freqtrade_assessment.proposed_entry_price,
+                freqtrade_assessment.proposed_stop_loss,
+                freqtrade_assessment.reason,
+            )
+        if settings.freqtrade_conflict_gate_enabled and freqtrade_assessment.alignment == 'conflict':
+            log.warning(
+                'Freqtrade conflict gate blocked Raeved %s %s for signal %s: %s',
+                candidate['call_side'],
+                signal.symbol,
+                signal_id,
+                freqtrade_assessment.reason,
+            )
+            return
+
     prices = {k.upper(): v.price for k, v in market.latest.items()}
     mode = runtime_values['execution_mode']
     authorization = await execution_policy.authorize_raeved(
@@ -624,6 +683,26 @@ async def _candidate_loop() -> None:
         if ids:
             await asyncio.gather(*(run_one(signal_id) for signal_id in ids))
         await asyncio.sleep(5)
+
+
+async def _freqtrade_observation_loop() -> None:
+    """Continuously observe technical opportunities without submitting orders."""
+    while True:
+        try:
+            await freqtrade.refresh_status()
+            opportunities = await freqtrade.poll_opportunities()
+            eligible = sum(1 for item in opportunities if item.eligible_external)
+            if opportunities:
+                log.info(
+                    'FREQTRADE OBSERVE active=%s independently_eligible=%s',
+                    len(opportunities),
+                    eligible,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception('Freqtrade read-only observation failed')
+        await asyncio.sleep(max(5, int(settings.freqtrade_poll_seconds)))
 
 
 async def _record_equity_loop() -> None:
@@ -903,6 +982,12 @@ async def lifespan(app: FastAPI):
     equity_task = asyncio.create_task(_record_equity_loop(), name='equity-recorder')
     candidate_task = asyncio.create_task(_candidate_loop(), name='signal-candidate-monitor')
     app.state.tasks = [market_task, social_task, equity_task, candidate_task]
+    if freqtrade.configured:
+        freqtrade_task = asyncio.create_task(
+            _freqtrade_observation_loop(),
+            name='freqtrade-readonly-observer',
+        )
+        app.state.tasks.append(freqtrade_task)
     resumed = await outcomes.resume_pending()
     if resumed:
         log.info('Resumed %s incomplete outcome trackers after restart', resumed)
@@ -919,9 +1004,10 @@ async def lifespan(app: FastAPI):
     await market.close()
     await ai.close()
     await vision.close()
+    await freqtrade.close()
 
 
-app = FastAPI(title='Raeved Crypto Futures Flow', version='0.13.0', lifespan=lifespan)
+app = FastAPI(title='Raeved Crypto Futures Flow', version='0.14.0', lifespan=lifespan)
 
 
 @app.get('/health')
@@ -944,6 +1030,13 @@ async def health() -> dict:
         'paper_leverage': paper.leverage,
         'execution_mode': runtime_values['execution_mode'],
         'execution_router': 'paper+shadow-adapters',
+        'freqtrade_observation_configured': freqtrade.configured,
+        'freqtrade_conflict_gate_enabled': bool(settings.freqtrade_conflict_gate_enabled),
+        'freqtrade_last_error': freqtrade.last_error,
+        'freqtrade_opportunity_count': len(freqtrade.latest_opportunities),
+        'freqtrade_independently_eligible_count': sum(
+            1 for item in freqtrade.latest_opportunities.values() if item.eligible_external
+        ),
         'threads_max_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
         'entry_watch_seconds': int(runtime_values['entry_watch_seconds']),
         'research_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
@@ -972,8 +1065,15 @@ async def state() -> dict:
         'prices': prices,
         'portfolio': _portfolio_payload(),
         'active_candidates': len(active_candidates),
+        'freqtrade': freqtrade.payload(),
         'activity': activity,
     }
+
+
+@app.get('/api/freqtrade')
+async def freqtrade_state() -> dict:
+    """Read-only Freqtrade strategy state and independent technical opportunities."""
+    return freqtrade.payload()
 
 
 @app.get('/api/analytics')
@@ -1020,11 +1120,19 @@ async def get_runtime_settings_endpoint() -> dict:
             'market_symbols': settings.symbols,
             'binance_futures_rest_base': settings.binance_futures_rest_base,
             'binance_futures_ws_base': settings.binance_futures_ws_base,
+            'freqtrade_observation_enabled': settings.freqtrade_observation_enabled,
+            'freqtrade_api_base': settings.freqtrade_api_base,
+            'freqtrade_timeframe': settings.freqtrade_timeframe,
+            'freqtrade_poll_seconds': settings.freqtrade_poll_seconds,
+            'freqtrade_poll_concurrency': settings.freqtrade_poll_concurrency,
+            'freqtrade_min_stop_atr_multiple': settings.freqtrade_min_stop_atr_multiple,
+            'freqtrade_conflict_gate_enabled': settings.freqtrade_conflict_gate_enabled,
         },
         'implemented': {
             'max_daily_loss_pct': settings.max_daily_loss_pct,
             'paper_account_restart_restore': 'paper_account_state is restored on startup',
             'funding_payments': 'published Binance funding settlements for open lots; no projected funding',
+            'freqtrade_observation': 'read-only analyzed-candle assessment and opportunity discovery; no order API',
         },
         'limitations': {
             'liquidation_model': 'simplified isolated-margin approximation; not Binance bracket-exact',
