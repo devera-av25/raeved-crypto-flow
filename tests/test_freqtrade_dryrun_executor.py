@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 
+import aiosqlite
 import pytest
 
 from app.execution.freqtrade import FreqtradeClientError, FreqtradeDryRunExecutor, FreqtradeJournal, FreqtradeOpenTrade, FreqtradeOpportunity, FreqtradePairFrame
@@ -14,9 +15,9 @@ def _opp():
 
 class FakeClient:
     configured=True
-    def __init__(self, *, dry_run=True, margin='isolated', ambiguous=False):
+    def __init__(self, *, dry_run=True, margin='isolated', ambiguous=False, reject_message=None):
         self.config={'dry_run':dry_run,'force_entry_enable':True,'trading_mode':'futures','margin_mode':margin,'exchange':'binance'}
-        self.open=[]; self.enter_calls=0; self.exit_calls=0; self.ambiguous=ambiguous
+        self.open=[]; self.enter_calls=0; self.exit_calls=0; self.ambiguous=ambiguous; self.reject_message=reject_message
     async def show_config(self): return dict(self.config)
     async def status(self): return list(self.open)
     async def pair_candles(self, pair, timeframe, *, limit=2):
@@ -24,7 +25,9 @@ class FakeClient:
         return FreqtradePairFrame(pair=pair,timeframe=timeframe,strategy='RaevedTechnicalObserver',columns=list(row),rows=[row])
     async def force_enter_dryrun(self, *, pair, side, stake_amount, leverage, entry_tag, order_type='market'):
         self.enter_calls+=1
-        trade=FreqtradeOpenTrade(trade_id='77',pair=pair,side=side.upper(),enter_tag=entry_tag,open_rate=101,current_rate=101,
+        if self.reject_message:
+            raise FreqtradeClientError(self.reject_message)
+        trade=FreqtradeOpenTrade(trade_id=str(76+self.enter_calls),pair=pair,side=side.upper(),enter_tag=entry_tag,open_rate=101,current_rate=101,
                                 stake_amount=stake_amount,leverage=leverage,open_date=datetime.now(timezone.utc))
         self.open=[trade]
         if self.ambiguous: raise FreqtradeClientError('connection dropped after POST')
@@ -35,6 +38,15 @@ class FakeClient:
 
 async def _seed(journal, opp):
     await journal.upsert_opportunity(opp); return await journal.create_observed_intent(opp)
+
+
+async def _expire_retry_cooldown(path, intent_id):
+    async with aiosqlite.connect(path) as db:
+        await db.execute(
+            "UPDATE freqtrade_dryrun_executions SET last_submission_at='2000-01-01T00:00:00+00:00' WHERE intent_id=?",
+            (intent_id,),
+        )
+        await db.commit()
 
 
 @pytest.mark.asyncio
@@ -73,3 +85,41 @@ async def test_final_target_triggers_dryrun_force_exit(tmp_path):
     await executor.tick([])
     execution=(await executor.store.list_recent())[0]
     assert client.exit_calls==1; assert execution['status']=='closed'; assert execution['exit_reason']=='TP'
+
+
+@pytest.mark.asyncio
+async def test_attempt_limit_preserves_last_freqtrade_rejection(tmp_path):
+    path=str(tmp_path/'raeved.db'); journal=FreqtradeJournal(path); opp=_opp(); intent=await _seed(journal,opp)
+    client=FakeClient(reject_message='Freqtrade POST /forceenter failed: HTTP 400 - Pair is not in whitelist')
+    executor=FreqtradeDryRunExecutor(client,journal,path,enabled=True,max_submit_attempts=2,retry_delay_seconds=1)
+
+    await executor.tick([opp])
+    await _expire_retry_cooldown(path, intent['id'])
+    await executor.tick([])
+    await _expire_retry_cooldown(path, intent['id'])
+    await executor.tick([])
+
+    current=(await journal.list_intents())[0]; execution=await executor.store.get(intent['id'])
+    assert current['state']=='failed_terminal'
+    assert execution['submission_attempts']==2
+    assert 'dryrun-submit-attempt-limit after 2/2 attempts' in execution['last_error']
+    assert 'Pair is not in whitelist' in execution['last_error']
+
+
+@pytest.mark.asyncio
+async def test_same_pair_authorized_intents_do_not_waste_duplicate_submissions(tmp_path):
+    path=str(tmp_path/'raeved.db'); journal=FreqtradeJournal(path); client=FakeClient()
+    first=await journal.create_intent(idempotency_key='raeved:a',origin='raeved',symbol='MELANIAUSDT',pair='MELANIA/USDT:USDT',side='LONG',
+        reference_entry=1.0,stop_loss=.98,targets=[1.04],state='authorized')
+    second=await journal.create_intent(idempotency_key='raeved:b',origin='raeved',symbol='MELANIAUSDT',pair='MELANIA/USDT:USDT',side='LONG',
+        reference_entry=1.0,stop_loss=.98,targets=[1.04],state='authorized')
+    executor=FreqtradeDryRunExecutor(client,journal,path,enabled=True)
+
+    await executor.tick([])
+
+    intents={item['id']:item for item in await journal.list_intents()}
+    states={intents[first['id']]['state'],intents[second['id']]['state']}
+    assert states=={'dryrun_filled','conflicted'}
+    assert client.enter_calls==1
+    conflicted=next(item for item in await executor.store.list_recent() if item['status']=='conflicted')
+    assert 'only one open trade per pair' in conflicted['last_error']
