@@ -62,6 +62,24 @@ class Settings(BaseSettings):
     # a paper lot. Live execution is intentionally not a supported mode.
     execution_mode: str = 'paper'
 
+    # Read-only Freqtrade strategy observation. Enabling this does NOT give
+    # Raeved an order-submission path; the client currently exposes only
+    # health/config/whitelist/analyzed-candle reads.
+    freqtrade_observation_enabled: bool = False
+    freqtrade_api_base: str = 'http://127.0.0.1:8080/api/v1'
+    freqtrade_username: str = ''
+    freqtrade_password: str = ''
+    freqtrade_timeframe: str = '5m'
+    freqtrade_poll_seconds: int = 15
+    freqtrade_poll_concurrency: int = 4
+    # Used only to propose a wider technical stop when the strategy exposes ATR.
+    # Proposed geometry is research metadata in this phase; it is not auto-applied.
+    freqtrade_min_stop_atr_multiple: float = 1.0
+    # Observe is the default. When true, a direct opposite Freqtrade technical
+    # assessment blocks a Raeved-originated paper/shadow entry, while neutral or
+    # unavailable assessments never veto it.
+    freqtrade_conflict_gate_enabled: bool = False
+
     entry_max_deviation_pct: float = 0.03
 
     binance_futures_ws_base: str = 'wss://fstream.binance.com/ws'
