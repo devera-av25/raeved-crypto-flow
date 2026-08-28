@@ -4,6 +4,67 @@ Freqtrade is the technical-analysis and simulated external-execution engine unde
 
 The recommended setup is **native Freqtrade on macOS/Linux**. Docker Compose remains only an optional fallback.
 
+## One physical database
+
+Raeved and Freqtrade now use the same SQLite file, normally:
+
+```text
+~/personal-workspace/raeved-crypto-flow/data/raeved-futures.db
+```
+
+The file contains two independently owned table namespaces:
+
+```text
+raeved-futures.db
+├── Raeved tables
+│   ├── posts / signals / signal_decisions
+│   ├── paper_trades
+│   ├── paper_exit_events / paper_funding_events
+│   ├── external_execution_intents / external_execution_events
+│   └── freqtrade_dryrun_executions
+└── Freqtrade tables
+    ├── trades
+    ├── orders
+    ├── pairlocks
+    ├── KeyValueStore
+    └── other Freqtrade persistence tables
+```
+
+Raeved never writes directly into Freqtrade's `trades` or `orders` tables. Freqtrade never writes into Raeved's intent or paper-trading tables.
+
+Older Raeved databases used the generic name `trades` for Raeved paper fills. Raeved now migrates that legacy table to `paper_trades` only when its columns prove it is the old Raeved schema. A Freqtrade-shaped `trades` table is left untouched.
+
+Both bundled Freqtrade configs deliberately contain:
+
+```json
+"db_url": "sqlite:///"
+```
+
+Freqtrade rejects that placeholder. This is intentional: starting the bundled config without the Raeved launcher must fail instead of silently creating another `tradesv3.dryrun.sqlite` database.
+
+## One-time migration from the old standalone Freqtrade DB
+
+If you already have `~/personal-workspace/freqtrade/tradesv3.dryrun.sqlite`, preserve its trades by merging it once into Raeved's database.
+
+**Stop both Raeved and Freqtrade first.** Then, from the Raeved repo:
+
+```bash
+cd ~/personal-workspace/raeved-crypto-flow
+python3 freqtrade_companion/unify_database.py \
+  --migrate-source ~/personal-workspace/freqtrade/tradesv3.dryrun.sqlite
+```
+
+The migration utility:
+
+- resolves the same `DATABASE_PATH` Raeved uses (including the root `.env` when present)
+- backs up both source and target databases
+- renames only a legacy Raeved `trades` table to `paper_trades`
+- copies the standalone Freqtrade tables, rows, indexes, and triggers into Raeved's database
+- verifies the Freqtrade trade count after the copy
+- never deletes the old source database
+
+Keep the old `tradesv3.dryrun.sqlite` as a backup until the shared setup is verified. It is no longer used by the launcher.
+
 ## Safety model
 
 There are two distinct Freqtrade modes.
@@ -51,7 +112,7 @@ A typical layout is:
 └── freqtrade/
 ```
 
-Copy the current companion strategy and the mode you want into the native Freqtrade checkout:
+Copy the current companion strategy and configs into the native Freqtrade checkout:
 
 ```bash
 cd ~/personal-workspace/raeved-crypto-flow
@@ -65,7 +126,9 @@ cp freqtrade_companion/user_data/config.dryrun.json \
 
 ## API credentials
 
-Keep API credentials in the Freqtrade process environment rather than committing them into JSON:
+You may keep API credentials in the local Freqtrade JSON files or in the Freqtrade process environment. Never commit real credentials to Raeved.
+
+When using environment values:
 
 ```bash
 export FREQTRADE__API_SERVER__USERNAME='raeved-observer'
@@ -83,35 +146,34 @@ FREQTRADE_USERNAME=raeved-observer
 FREQTRADE_PASSWORD=<same-password>
 ```
 
-## Start observation mode
+## Start Freqtrade natively
+
+Use the Raeved launcher instead of calling `freqtrade trade` directly. It resolves Raeved's database path, prepares the legacy paper-table migration if necessary, sets the shared `FREQTRADE__DB_URL`, and applies the strategy safety mode.
+
+Observation mode:
 
 ```bash
-cd ~/personal-workspace/freqtrade
-source .venv/bin/activate
-export RAEVED_FREQTRADE_OBSERVATION_ONLY=true
-export RAEVED_FREQTRADE_EXECUTION_MODE=observe
-freqtrade trade \
-  --config user_data/config.observer.json \
-  --strategy RaevedTechnicalObserver
+cd ~/personal-workspace/raeved-crypto-flow
+bash freqtrade_companion/run_native.sh observe
 ```
 
-## Start Raeved-controlled dry-run mode
-
-Stop the observation process first. Then:
+Raeved-controlled dry-run mode:
 
 ```bash
-cd ~/personal-workspace/freqtrade
-source .venv/bin/activate
-export RAEVED_FREQTRADE_OBSERVATION_ONLY=false
-export RAEVED_FREQTRADE_EXECUTION_MODE=dryrun
-freqtrade trade \
-  --config user_data/config.dryrun.json \
-  --strategy RaevedTechnicalObserver
+cd ~/personal-workspace/raeved-crypto-flow
+bash freqtrade_companion/run_native.sh dryrun
 ```
 
-In the Raeved root `.env`, deliberately enable the executor:
+The launcher assumes the native Freqtrade checkout is `~/personal-workspace/freqtrade`. If yours is elsewhere:
+
+```bash
+FREQTRADE_HOME=/path/to/freqtrade bash freqtrade_companion/run_native.sh dryrun
+```
+
+In the Raeved root `.env`, deliberately enable the executor for dry-run mode:
 
 ```text
+FREQTRADE_OBSERVATION_ENABLED=true
 FREQTRADE_DRYRUN_EXECUTION_ENABLED=true
 FREQTRADE_DRYRUN_AUTO_AUTHORIZE=true
 FREQTRADE_DRYRUN_MIN_STRENGTH=80
