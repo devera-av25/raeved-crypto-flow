@@ -10,11 +10,12 @@ class FreqtradeClientError(RuntimeError):
 
 
 class FreqtradeClient:
-    """Read-only client used for strategy assessment and opportunity observation.
+    """Authenticated Freqtrade REST client.
 
-    Freqtrade accepts HTTP Basic authentication on protected API endpoints. This
-    client intentionally exposes no order-creation method in the observation
-    phase so enabling assessment cannot accidentally place a trade.
+    Observation uses only GET endpoints. The two mutating methods exposed here
+    are deliberately narrow and are used only by Raeved's dry-run executor:
+    force-enter and force-exit. The executor independently refuses to call them
+    unless Freqtrade reports ``dry_run=true`` at runtime.
     """
 
     def __init__(
@@ -54,6 +55,18 @@ class FreqtradeClient:
         except (httpx.HTTPError, ValueError) as exc:
             raise FreqtradeClientError(f'Freqtrade GET {path} failed: {exc}') from exc
 
+    async def _post(self, path: str, payload: dict[str, Any]) -> Any:
+        if not self.configured:
+            raise FreqtradeClientError('Freqtrade is not configured')
+        try:
+            response = await self.client.post(path, json=payload)
+            response.raise_for_status()
+            return response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            # A transport failure after a POST may be ambiguous. Callers must
+            # reconcile /status before deciding whether a retry is safe.
+            raise FreqtradeClientError(f'Freqtrade POST {path} failed: {exc}') from exc
+
     async def ping(self) -> bool:
         if not self.configured:
             return False
@@ -80,7 +93,6 @@ class FreqtradeClient:
         return [str(value) for value in payload.get('whitelist') or []]
 
     async def status(self) -> list[FreqtradeOpenTrade]:
-        """Return the bot's actual open-trade ledger from the read-only /status API."""
         payload = await self._get('/status')
         if isinstance(payload, dict):
             raw_trades = payload.get('trades') or payload.get('data') or []
@@ -97,6 +109,13 @@ class FreqtradeClient:
             if trade.pair and trade.is_open:
                 trades.append(trade)
         return trades
+
+    async def trade(self, trade_id: str | int) -> FreqtradeOpenTrade | None:
+        payload = await self._get(f'/trade/{trade_id}')
+        if not isinstance(payload, dict):
+            return None
+        trade = FreqtradeOpenTrade.from_api(payload)
+        return trade if trade.pair else None
 
     async def pair_candles(self, pair: str, timeframe: str, *, limit: int = 3) -> FreqtradePairFrame:
         payload = await self._get(
@@ -115,3 +134,55 @@ class FreqtradeClient:
         if not frame.timeframe:
             frame = frame.model_copy(update={'timeframe': timeframe})
         return frame
+
+    async def force_enter_dryrun(
+        self,
+        *,
+        pair: str,
+        side: str,
+        stake_amount: float,
+        leverage: float,
+        entry_tag: str,
+        order_type: str = 'market',
+    ) -> FreqtradeOpenTrade | None:
+        """Submit one deliberately tagged Freqtrade force-enter request.
+
+        Runtime dry-run verification is *not* performed here; it is owned by the
+        executor immediately before every mutating request so this low-level
+        client cannot accidentally mistake stale config for current bot state.
+        """
+        normalized_side = str(side or '').strip().lower()
+        if normalized_side not in {'long', 'short'}:
+            raise ValueError(f'Unsupported Freqtrade entry side: {side}')
+        payload = await self._post('/forceenter', {
+            'pair': str(pair),
+            'side': normalized_side,
+            'ordertype': str(order_type or 'market').lower(),
+            'stakeamount': float(stake_amount),
+            'entry_tag': str(entry_tag),
+            'leverage': float(leverage),
+        })
+        if not isinstance(payload, dict):
+            raise FreqtradeClientError('Freqtrade forceenter returned a non-object payload')
+        if 'trade_id' not in payload:
+            status = str(payload.get('status') or '')
+            if status:
+                raise FreqtradeClientError(f'Freqtrade forceenter did not create a trade: {status}')
+            return None
+        return FreqtradeOpenTrade.from_api(payload)
+
+    async def force_exit_dryrun(
+        self,
+        *,
+        trade_id: str | int,
+        order_type: str = 'market',
+    ) -> dict[str, Any]:
+        payload = await self._post('/forceexit', {
+            'tradeid': trade_id,
+            'ordertype': str(order_type or 'market').lower(),
+        })
+        result = dict(payload) if isinstance(payload, dict) else {'status': str(payload)}
+        status = str(result.get('status') or result.get('result') or '')
+        if status.lower().startswith('error'):
+            raise FreqtradeClientError(f'Freqtrade forceexit failed: {status}')
+        return result

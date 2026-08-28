@@ -1,25 +1,81 @@
+from ...config import get_settings
 from .assessment import assess_frame
 from .client import FreqtradeClient, FreqtradeClientError
+from .executor import FreqtradeDryRunExecutor
 from .journal import FreqtradeJournal
-from .models import (
-    FreqtradeOpenTrade,
-    FreqtradeOpportunity,
-    FreqtradePairFrame,
-    FreqtradeTechnicalAssessment,
-)
-from .monitor import FreqtradeObservationService
+from .models import FreqtradeOpenTrade, FreqtradeOpportunity, FreqtradePairFrame, FreqtradeTechnicalAssessment
+from .monitor import FreqtradeObservationService as _ObservationService
 from .symbols import to_freqtrade_pair, to_raeved_symbol
 
+
+class FreqtradeObservationService(_ObservationService):
+    """Phase-3 observer plus opt-in Raeved-controlled Freqtrade dry-run execution."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        settings = get_settings()
+        self.dryrun_executor = None
+        self._dryrun_intents = []
+        if self.journal is not None:
+            self.dryrun_executor = FreqtradeDryRunExecutor(
+                self.client, self.journal, settings.database_path,
+                enabled=settings.freqtrade_dryrun_execution_enabled,
+                auto_authorize=settings.freqtrade_dryrun_auto_authorize,
+                min_strength=settings.freqtrade_dryrun_min_strength,
+                risk_budget_usdt=settings.freqtrade_dryrun_risk_budget_usdt,
+                max_stake_usdt=settings.freqtrade_dryrun_max_stake_usdt,
+                leverage=settings.freqtrade_dryrun_leverage,
+                stop_atr_multiple=settings.freqtrade_dryrun_stop_atr_multiple,
+                take_profit_rr=settings.freqtrade_dryrun_take_profit_rr,
+                retry_delay_seconds=settings.freqtrade_dryrun_retry_delay_seconds,
+                max_submit_attempts=settings.freqtrade_dryrun_max_submit_attempts,
+                intent_max_age_seconds=settings.freqtrade_dryrun_intent_max_age_seconds,
+                max_concurrent_trades=settings.freqtrade_dryrun_max_concurrent_trades,
+                timeframe=self.timeframe,
+            )
+
+    async def poll_opportunities(self):
+        opportunities = await super().poll_opportunities()
+        if self.dryrun_executor is not None:
+            await self.dryrun_executor.tick(opportunities)
+            executions = {x['intent_id']: x for x in self.dryrun_executor.latest_executions}
+            self._dryrun_intents = []
+            for intent in await self.journal.list_intents(limit=100):
+                merged = dict(intent); execution = executions.get(intent.get('id'))
+                if execution:
+                    merged.update({f'execution_{k}': v for k, v in execution.items() if k != 'intent_id'})
+                self._dryrun_intents.append(merged)
+        return opportunities
+
+    def payload(self) -> dict:
+        payload = super().payload()
+        payload['dryrun_execution'] = self.dryrun_executor.payload() if self.dryrun_executor else {
+            'enabled': False, 'ready': False, 'open_trades': [], 'executions': []
+        }
+        payload['dryrun_execution']['intents'] = list(self._dryrun_intents)
+        return payload
+
+
 __all__ = [
-    'FreqtradeClient',
-    'FreqtradeClientError',
-    'FreqtradeJournal',
-    'FreqtradeObservationService',
-    'FreqtradeOpenTrade',
-    'FreqtradeOpportunity',
-    'FreqtradePairFrame',
-    'FreqtradeTechnicalAssessment',
-    'assess_frame',
-    'to_freqtrade_pair',
-    'to_raeved_symbol',
+    'FreqtradeClient', 'FreqtradeClientError', 'FreqtradeDryRunExecutor', 'FreqtradeJournal',
+    'FreqtradeObservationService', 'FreqtradeOpenTrade', 'FreqtradeOpportunity', 'FreqtradePairFrame',
+    'FreqtradeTechnicalAssessment', 'assess_frame', 'to_freqtrade_pair', 'to_raeved_symbol',
 ]
+
+
+def _install_dashboard_extension() -> None:
+    try:
+        from ... import viability_ui as viability_module
+        from ...freqtrade_ui import freqtrade_ui_injection
+    except Exception:
+        return
+    original = viability_module.viability_ui_injection
+    if getattr(original, '_raeved_freqtrade_extended', False):
+        return
+    def combined_injection() -> str:
+        return original() + freqtrade_ui_injection()
+    combined_injection._raeved_freqtrade_extended = True  # type: ignore[attr-defined]
+    viability_module.viability_ui_injection = combined_injection
+
+
+_install_dashboard_extension()
