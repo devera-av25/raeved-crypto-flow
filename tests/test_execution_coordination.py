@@ -27,29 +27,31 @@ def test_freqtrade_opportunity_is_allowed_when_raeved_has_no_equivalent_position
     assert result.allow_new_external_position
 
 
-def test_same_direction_raeved_position_requires_coordination_instead_of_doubling():
+def test_same_direction_raeved_position_is_advisory_not_executable_collision():
     paper = FuturesPaperExecutor(10_000, .10, .50, fee_rate=0, slippage_rate=0)
     assert paper.simulate(_signal('long-1', 'LONG'), 100, {'ETHUSDT': 100}) is not None
 
     result = evaluate_raeved_position_overlap(paper, 'ETHUSDT', 'LONG')
 
     assert result.state == 'same_direction_existing'
-    assert not result.allow_new_external_position
+    assert result.allow_new_external_position
     assert result.same_direction_lots == 1
+    assert 'Research overlap' in result.reason
 
 
-def test_opposite_raeved_position_is_explicit_conflict():
+def test_opposite_raeved_position_is_research_conflict_but_not_hard_blocker():
     paper = FuturesPaperExecutor(10_000, .10, .50, fee_rate=0, slippage_rate=0)
     assert paper.simulate(_signal('short-1', 'SHORT'), 100, {'ETHUSDT': 100}) is not None
 
     result = evaluate_raeved_position_overlap(paper, 'ETHUSDT', 'LONG')
 
     assert result.state == 'opposing_position_conflict'
-    assert not result.allow_new_external_position
+    assert result.allow_new_external_position
     assert result.opposing_lots == 1
+    assert 'actual Freqtrade' in result.reason
 
 
-def test_mixed_raeved_lots_are_treated_as_conflict_for_external_entry():
+def test_mixed_raeved_lots_remain_advisory_research_context():
     paper = FuturesPaperExecutor(10_000, .10, .50, fee_rate=0, slippage_rate=0)
     assert paper.simulate(_signal('long-1', 'LONG'), 100, {'ETHUSDT': 100}) is not None
     assert paper.simulate(_signal('short-1', 'SHORT'), 100, {'ETHUSDT': 100}) is not None
@@ -57,6 +59,6 @@ def test_mixed_raeved_lots_are_treated_as_conflict_for_external_entry():
     result = evaluate_raeved_position_overlap(paper, 'ETHUSDT', 'LONG')
 
     assert result.state == 'mixed_raeved_exposure'
-    assert not result.allow_new_external_position
+    assert result.allow_new_external_position
     assert result.same_direction_lots == 1
     assert result.opposing_lots == 1
