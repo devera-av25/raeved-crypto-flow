@@ -43,4 +43,5 @@ class PaperExecutionAdapter:
             status='executed',
             reason='paper trade opened',
             trade_id=trade.id,
+            fill_price=trade.fill_price,
         )
