@@ -1,19 +1,26 @@
 # Raeved Crypto Flow
 
-AI-assisted **crypto futures** social-signal research, decision, and paper-trading platform.
+AI-assisted **crypto futures** social-signal research, decision, and paper-trading platform with optional read-only Freqtrade technical cross-validation.
 
 ## Current scope
 
 Raeved is deliberately **Binance USD-M Futures research/paper only**. It consumes public Threads posts and public Binance futures market data, extracts and grounds directional trade information, measures what futures prices do after signals, and simulates signal-isolated LONG/SHORT positions with virtual USDT.
 
-There is currently:
+The repository now also contains a companion Freqtrade observer. When enabled, Raeved can:
+
+- ask a running Freqtrade strategy for a technical second opinion on a Raeved Entry/TP/SL plan;
+- classify the answer as `confirm`, `neutral`, `conflict`, `adjust`, or `unavailable`;
+- record an ATR-based wider-stop proposal when the Raeved stop appears technically too tight;
+- observe independent Freqtrade `enter_long` / `enter_short` opportunities;
+- preserve the rule that a Freqtrade opportunity remains eligible when Raeved has no equivalent open position.
+
+There is still:
 
 - no authenticated Binance trading client in Raeved;
 - no live-order path;
-- no Freqtrade adapter yet;
+- no Freqtrade order-submission method in Raeved;
+- no automatic application of Freqtrade Entry/SL proposals;
 - no automatic use of source-advertised leverage.
-
-The codebase now has an execution-domain boundary so an external executor such as Freqtrade can be added without replacing Raeved's independent research simulator.
 
 ## Research and decision pipeline
 
@@ -28,15 +35,17 @@ The codebase now has an execution-domain boundary so an external executor such a
 9. Capture source-time/reference prices and public mark-price history.
 10. Build a source reference plan and a current adaptive Raeved Entry/TP/SL plan.
 11. Compute independent source quality and market viability rather than blending them into one opaque score.
-12. Record RSI(14), MACD(12,26,9), 1h trend, and 4h trend as research context. These indicators are not currently hard execution gates.
+12. Record RSI(14), MACD(12,26,9), 1h trend, and 4h trend as Raeved research context.
 13. Freeze a final execution plan at the expected paper fill and require minimum weighted reward:risk.
-14. Pass approved decisions through `ExecutionPolicy -> ExecutionIntent -> ExecutionRouter`.
-15. Route the intent to the configured paper or shadow adapter.
-16. Record signal outcomes, execution decisions, portfolio state, funding, exits, and analytics in SQLite.
+14. If the Freqtrade observer is configured, obtain and record a technical assessment of the plan.
+15. Pass approved decisions through `ExecutionPolicy -> ExecutionIntent -> ExecutionRouter`.
+16. Route the intent to the configured paper or shadow adapter.
+17. Independently observe Freqtrade-originated technical opportunities and classify their overlap with Raeved positions.
+18. Record signal outcomes, execution decisions, portfolio state, funding, exits, and analytics in SQLite.
 
 ## Execution-domain boundary
 
-Raeved's final execution path is now explicitly separated from signal interpretation:
+Raeved's final execution path is separated from signal interpretation:
 
 ```text
 Threads / source evidence
@@ -49,6 +58,8 @@ adaptive Raeved plan
         ↓
 frozen fill-anchored execution plan
         ↓
+optional Freqtrade technical assessment
+        ↓
 ExecutionPolicy
         ↓
 ExecutionIntent
@@ -59,31 +70,96 @@ ExecutionRouter
  paper      shadow
 ```
 
-`ExecutionIntent` already supports `origin=raeved|freqtrade` so future technical opportunities can enter the same coordination/risk layer without making Raeved social evidence mandatory.
+`ExecutionIntent` supports `origin=raeved|freqtrade` so a future Freqtrade dry-run executor can use the same coordination/risk layer without making Threads/social evidence mandatory.
 
-### Future Raeved/Freqtrade coordination rule
+## Read-only Freqtrade cross-validation
 
-The branch now contains an explicit position-overlap policy for the eventual Freqtrade adapter:
+The current Freqtrade phase is deliberately observational.
+
+Raeved's client exposes only read operations for:
+
+- health/config state;
+- current whitelist;
+- analyzed `pair_candles` data.
+
+There is **no** `/forceenter`, `/forceexit`, or other order method in the Raeved Freqtrade client.
+
+### Raeved-originated plan
 
 ```text
-Freqtrade opportunity + no Raeved position for the contract
-→ external opportunity remains eligible
+Raeved LONG/SHORT plan
+        ↓
+Freqtrade analyzed candle
+        ↓
+active enter_long / enter_short
++ EMA / MACD / RSI / ATR context
+        ↓
+confirm / neutral / conflict / adjust / unavailable
+```
+
+Default behavior is observation only:
+
+```text
+FREQTRADE_CONFLICT_GATE_ENABLED=false
+```
+
+With this default, even a `conflict` is recorded but does not veto the Raeved paper/shadow entry. If explicitly enabled, only a direct `conflict` can veto; `neutral` and `unavailable` never become artificial negative evidence.
+
+An `adjust` result may include a proposed Entry or SL. In this phase that geometry is **not automatically applied**. This preserves the original Raeved plan so the proposal can be evaluated before technical adjustment receives execution authority.
+
+### Freqtrade-originated opportunity
+
+The observer continuously reads active Freqtrade strategy entries and applies Raeved's position-overlap rule:
+
+```text
+Freqtrade opportunity + no Raeved position for contract + side
+→ eligible_external=true
 
 Freqtrade opportunity + equivalent Raeved same-side position
 → coordinate; do not blindly double exposure
 
 Freqtrade opportunity + opposing Raeved position
-→ explicit conflict/reversal policy
+→ explicit conflict/reversal state
 
 Freqtrade opportunity + mixed Raeved LONG/SHORT research exposure
 → conflict state
 ```
 
-This preserves the agreed principle that **absence of an equivalent Raeved position is not a veto on a Freqtrade-originated technical opportunity**.
+**No Threads signal is required for a Freqtrade-originated opportunity.** Absence of an equivalent Raeved position is not a veto.
+
+Read current observer state at:
+
+```text
+GET /api/freqtrade
+```
+
+`/health` also reports observer configuration, errors, active technical-opportunity count, and independently eligible count.
+
+## Bundled Freqtrade companion
+
+A reproducible observer lives under:
+
+```text
+freqtrade_companion/
+```
+
+It includes:
+
+- `docker-compose.yml` using `freqtradeorg/freqtrade:stable`;
+- a Binance USD-M isolated-futures dry-run config;
+- `RaevedTechnicalObserver.py`;
+- localhost-only port mapping `127.0.0.1:8080:8080`;
+- environment-provided REST credentials;
+- `force_entry_enable=false`;
+- `RAEVED_FREQTRADE_OBSERVATION_ONLY=true`.
+
+The strategy emits normal Freqtrade `enter_long` / `enter_short` signals plus technical columns, but its `confirm_trade_entry()` rejects all orders by default. This gives two safeguards in the current phase: Freqtrade is dry-run **and** strategy entries are vetoed.
+
+See `freqtrade_companion/README.md` for setup.
 
 ## Binance USD-M Futures market data
 
-The market layer intentionally uses public/read-only futures endpoints:
+The Raeved market layer intentionally uses public/read-only futures endpoints:
 
 ```text
 REST:      https://fapi.binance.com
@@ -119,7 +195,7 @@ Every executed social signal remains its own trade with its own:
 
 Multiple same-direction trades may coexist, and **LONG and SHORT research lots for the same symbol may coexist simultaneously**. Net `positions` and `avg_costs` are reporting summaries only; risk, P&L, margin, and exits are calculated from the independent lots.
 
-This is intentional. The paper engine measures signal/source alpha independently even when a future executable portfolio such as Freqtrade cannot represent every simultaneous signal independently.
+This is intentional. The paper engine measures signal/source alpha independently even when a future executable Freqtrade portfolio cannot represent every simultaneous signal independently.
 
 ### Margin and leverage
 
@@ -145,7 +221,7 @@ Paper fills apply configurable fees and slippage.
 
 Published Binance funding settlements are applied once per eligible open lot. Positive funding charges LONG lots and credits SHORT lots; negative funding does the inverse.
 
-Raeved also records a **simplified isolated-margin liquidation approximation** using a configurable maintenance-margin rate. It is intentionally not represented as Binance's exact bracketed liquidation calculation.
+Raeved records a **simplified isolated-margin liquidation approximation** using a configurable maintenance-margin rate. It is intentionally not represented as Binance's exact bracketed liquidation calculation.
 
 ## TP/SL management
 
@@ -189,7 +265,7 @@ MARKET VIABILITY (Market-V)
 Is the opportunity still executable under current Binance conditions?
 ```
 
-Technical indicators are stored as context but are not yet automatically promoted into hard gates. This lets their value be measured empirically before changing strategy behavior.
+Raeved technical indicators are stored as context rather than hard gates. Freqtrade technical evidence is also kept as an independent dimension rather than being naively averaged with social/source score.
 
 ## Outcome and latency analytics
 
@@ -216,7 +292,7 @@ post timestamp -> price ready
 source timestamp -> source-time reference
 ```
 
-`signal_decisions` also records source evidence, market features, indicator context, and gate results for later audit/research.
+`signal_decisions` records source evidence, market features, indicator context, gate results, and—when enabled—the Freqtrade technical assessment.
 
 ## Shadow mode
 
@@ -232,7 +308,7 @@ A shadow lifecycle records:
 - all-target completion;
 - stop resolution.
 
-The execution-router architecture is intentionally designed so paper, shadow, and a future Freqtrade dry-run adapter can later be observed as separate analytical tracks.
+The execution-router architecture is designed so paper, shadow, and later Freqtrade dry-run execution can remain separate analytical tracks.
 
 ## Restart recovery and risk controls
 
@@ -253,7 +329,7 @@ Candidate restart reconstruction is not implemented yet: open paper positions su
 
 ## Image evidence
 
-When configured, Gemini may extract only explicit visible facts from public Threads images:
+When configured, Gemini may extract explicit visible facts from public Threads images:
 
 - visible text;
 - assets;
@@ -272,65 +348,35 @@ IMAGE_ANALYSIS_ENABLED=false
 IMAGE_EXECUTION_ENABLED=false
 ```
 
-## Runtime-configurable settings
+## Configuration
 
-Validated hot settings include:
+Validated Raeved hot settings include the source/viability thresholds, Threads controls, aliases, paper allocation, fees/slippage/leverage, execution mode, and analytics cadence.
 
-- source-score floor;
-- market-viability threshold;
-- minimum execution R:R;
-- Threads watchlist;
-- Threads poll interval/concurrency/fetch limit;
-- post-age window;
-- explicit-entry watch window;
-- contract aliases;
-- maximum margin allocation per signal;
-- maximum gross per-asset margin exposure;
-- paper fees/slippage/leverage;
-- execution mode (`paper` or `shadow`);
-- analytics snapshot interval;
-- maximum entry deviation.
+Freqtrade observer settings are currently **restart-required** so credentials and network topology cannot be silently changed through the research dashboard.
 
-Runtime overrides are persisted in SQLite and restored after restart.
+Root `.env` example:
 
-## Local setup
+```text
+FREQTRADE_OBSERVATION_ENABLED=false
+FREQTRADE_API_BASE=http://127.0.0.1:8080/api/v1
+FREQTRADE_USERNAME=
+FREQTRADE_PASSWORD=
+FREQTRADE_TIMEFRAME=5m
+FREQTRADE_POLL_SECONDS=15
+FREQTRADE_POLL_CONCURRENCY=4
+FREQTRADE_MIN_STOP_ATR_MULTIPLE=1.0
+FREQTRADE_CONFLICT_GATE_ENABLED=false
+```
+
+Do **not** commit `.env`.
+
+## Local Raeved setup
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-```
-
-Example research configuration:
-
-```text
-DATABASE_PATH=./data/raeved-futures.db
-DEEPSEEK_API_KEY=...
-THREADS_PROVIDER=cli
-THREADS_CLI_PATH=/Users/your-user/go/bin/th
-THREADS_WATCHLIST=incomes_sharks,gorillacryptox,alexandrosnguyen.real
-THREADS_POLL_SECONDS=15
-THREADS_POLL_CONCURRENCY=6
-THREADS_FETCH_LIMIT=20
-THREADS_MAX_POST_AGE_SECONDS=3600
-ENTRY_WATCH_SECONDS=14400
-MIN_SOURCE_SCORE=50
-MIN_SIGNAL_SCORE=75
-MIN_EXECUTION_RR=1
-PAPER_LEVERAGE=1
-PAPER_FEE_RATE=0.001
-PAPER_SLIPPAGE_RATE=0.0005
-ENTRY_MAX_DEVIATION_PCT=0.03
-BINANCE_FUTURES_REST_BASE=https://fapi.binance.com
-BINANCE_FUTURES_WS_BASE=wss://fstream.binance.com/ws
-```
-
-Do **not** commit `.env`.
-
-Run:
-
-```bash
 uvicorn app.main:app --reload
 ```
 
@@ -338,9 +384,10 @@ Endpoints:
 
 - `/` — research terminal
 - `/health` — runtime/capability health
-- `/api/state` — current market and paper state
+- `/api/state` — current market, paper, and observer state
 - `/api/analytics` — research analytics
 - `/api/settings` — runtime settings and implementation/limitation metadata
+- `/api/freqtrade` — read-only Freqtrade observer state and technical opportunities
 
 ## Tests and CI
 
@@ -350,14 +397,22 @@ Run locally:
 pytest -q
 ```
 
-A GitHub Actions workflow now runs the complete pytest suite on pushes and pull requests using Python 3.12.
+GitHub Actions runs the complete pytest suite on pushes and pull requests using Python 3.12.
 
-Coverage includes signal interpretation/grounding, Threads normalization, futures market behavior, indicators, viability, execution-plan geometry, independent paper lots, exits, fees/slippage/leverage, funding, analytics, the execution policy/router, and Raeved/Freqtrade position-overlap semantics.
+Coverage includes signal interpretation/grounding, Threads normalization, futures market behavior, indicators, viability, execution-plan geometry, independent paper lots, exits, funding, analytics, execution policy/router, Freqtrade pair mapping, technical assessment, independent Freqtrade opportunity semantics, and companion safety defaults.
 
 ## Current safeguards
 
 - No live executor exists.
-- Binance access in Raeved is public/read-only market data.
+- Raeved's Binance access is public/read-only market data.
+- Raeved's Freqtrade client exposes no order method.
+- The companion Freqtrade config is `dry_run=true`.
+- The companion strategy rejects entries by default through `RAEVED_FREQTRADE_OBSERVATION_ONLY=true`.
+- Freqtrade REST is published to localhost only by the bundled Compose file.
+- `force_entry_enable=false` in the companion config.
+- Freqtrade credentials are environment-only; no credentials are committed.
+- Freqtrade `adjust` proposals are not auto-applied.
+- Freqtrade conflict gating is disabled by default.
 - The AI does not choose Raeved position size or local leverage.
 - Source-advertised leverage is never copied automatically.
 - Source quality and market viability are independent gates.
@@ -366,33 +421,34 @@ Coverage includes signal interpretation/grounding, Threads normalization, future
 - Daily-loss circuit breaker blocks new paper capital after the threshold is reached.
 - Paper state mutations are transactionally persisted with account state.
 - Unknown futures contracts are verified before use.
-- Freqtrade-originated opportunities are explicitly designed not to require an equivalent Raeved position.
+- A Freqtrade-originated opportunity does not require an equivalent Raeved position or social signal.
 
 ## Known limitations / next integration work
 
-- `ExecutionIntent` is currently a serializable domain object but does not yet have its own durable intent/event journal. External execution will require persisted idempotency and reconciliation states.
-- Active unfilled candidates are not reconstructed after restart.
+- `ExecutionIntent` does not yet have its own durable intent/event journal. External execution requires persisted idempotency and reconciliation states.
+- Active unfilled Raeved candidates are not reconstructed after restart.
+- Freqtrade-only opportunities are currently current-state observations, not a durable historical opportunity journal.
 - The paper liquidation model is deliberately approximate rather than Binance bracket-exact.
 - Paper funding accounting is research-oriented and should not be treated as exchange-ledger truth.
-- Freqtrade technical assessment, dynamic Entry/SL adjustment, actual-fill re-anchoring, and external order reconciliation are not implemented yet.
+- Freqtrade Entry/SL adjustment is proposal-only; no automatic geometry rewrite or risk-to-stop resize occurs yet.
+- Freqtrade dry-run execution and actual-fill re-anchoring are not enabled yet.
 - No live or authenticated exchange execution should be enabled until dry-run/shadow evidence and operational safety gates justify it.
 
-## Planned Freqtrade integration
-
-The intended progression is:
+## Planned Freqtrade progression
 
 ```text
-1. Raeved execution intent/router foundation        ← current
-2. Freqtrade technical assessment adapter
-3. Freqtrade position/capacity shadow checks
-4. Freqtrade dry-run execution
-5. actual-fill plan re-anchoring
-6. controlled technical Entry/SL adjustment
-7. risk-to-stop sizing and idempotent reconciliation
-8. only then consider tightly limited live execution
+1. Raeved execution intent/router foundation                done
+2. Freqtrade read-only technical assessment                 done
+3. Independent Freqtrade opportunity observation            done
+4. Observation-only companion strategy/service              done
+5. Durable external intent/opportunity journal               next
+6. Freqtrade dry-run execution + reconciliation
+7. actual-fill plan re-anchoring
+8. bounded Entry/SL adjustment + risk-to-stop resizing
+9. only then consider tightly limited live execution
 ```
 
 Both systems remain valid opportunity generators:
 
-- Raeved-originated opportunity → Freqtrade gives a technical second opinion and may eventually propose bounded Entry/SL improvements.
+- Raeved-originated opportunity → Freqtrade provides a technical second opinion and can propose bounded Entry/SL improvements for later evaluation.
 - Freqtrade-originated opportunity → absence of an equivalent Raeved position remains neutral/eligible; Raeved social evidence is additional context, not a mandatory approval stamp.
