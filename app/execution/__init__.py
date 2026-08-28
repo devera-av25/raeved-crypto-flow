@@ -1,3 +1,4 @@
+from .coordination import PositionCoordination, evaluate_raeved_position_overlap
 from .models import ExecutionContext, ExecutionIntent, ExecutionResult
 from .paper_adapter import PaperExecutionAdapter
 from .policy import AuthorizationDecision, ExecutionPolicy
@@ -12,5 +13,7 @@ __all__ = [
     'ExecutionResult',
     'ExecutionRouter',
     'PaperExecutionAdapter',
+    'PositionCoordination',
     'ShadowExecutionAdapter',
+    'evaluate_raeved_position_overlap',
 ]
