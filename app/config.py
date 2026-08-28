@@ -7,13 +7,21 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore')
 
     app_env: str = 'development'
-    host: str = '0.0.0.0'
+    # Keep the unauthenticated research dashboard private by default. Container
+    # deployments can explicitly opt into 0.0.0.0 through their runtime config.
+    host: str = '127.0.0.1'
     port: int = 8000
     database_path: str = './data/raeved-futures.db'
 
     deepseek_api_key: str = ''
     deepseek_base_url: str = 'https://api.deepseek.com'
     deepseek_model: str = 'deepseek-v4-flash'
+    gemini_api_key: str = ''
+    gemini_model: str = 'gemini-3.5-flash-lite'
+    image_analysis_enabled: bool = False
+    # Keep image-derived signals in research/shadow until their extraction
+    # accuracy has been independently evaluated.
+    image_execution_enabled: bool = False
 
     threads_provider: str = 'cli'
     threads_cli_path: str = 'th'
@@ -21,10 +29,19 @@ class Settings(BaseSettings):
     # Sole post-age freshness policy. 3600 is intentionally permissive for
     # development; deployment can lower this (for example to 300 seconds).
     threads_max_post_age_seconds: int = 3600
+    # Explicit source entry-zone plans may wait longer for a retest; market-now
+    # calls still use THREADS_MAX_POST_AGE_SECONDS.
+    entry_watch_seconds: int = 14400
     threads_access_token: str = ''
     threads_api_base: str = 'https://graph.threads.net'
     threads_watchlist: str = ''
     threads_poll_seconds: int = 15
+    # Profile retrieval is I/O bound. A bounded pool keeps a large watchlist
+    # responsive without creating an uncontrolled request burst.
+    threads_poll_concurrency: int = 6
+    # Explicit, operator-reviewed source ticker -> Binance USD-M asset aliases.
+    # Example: BEAMAX=BEAMX
+    contract_aliases: str = ''
 
     starting_cash_usdt: float = 100000.0
     max_position_pct: float = 0.03
@@ -38,6 +55,12 @@ class Settings(BaseSettings):
     paper_fee_rate: float = 0.001
     paper_slippage_rate: float = 0.0005
     paper_leverage: float = 1.0
+    # Conservative simplified isolated-margin model for paper research. This is
+    # not an exchange liquidation-price calculator.
+    paper_maintenance_margin_rate: float = 0.005
+    # Shadow evaluates all gates and records the frozen decision but never opens
+    # a paper lot. Live execution is intentionally not a supported mode.
+    execution_mode: str = 'paper'
 
     entry_max_deviation_pct: float = 0.03
 
@@ -49,11 +72,37 @@ class Settings(BaseSettings):
 
     @property
     def watchlist(self) -> list[str]:
-        return [x.strip().lstrip('@') for x in self.threads_watchlist.split(',') if x.strip()]
+        result: list[str] = []
+        seen: set[str] = set()
+        for value in self.threads_watchlist.split(','):
+            username = value.strip().lstrip('@')
+            if not username or username.lower() in seen:
+                continue
+            seen.add(username.lower())
+            result.append(username)
+        return result
 
     @property
     def symbols(self) -> list[str]:
         return [x.strip().lower() for x in self.market_symbols.split(',') if x.strip()]
+
+    @property
+    def contract_alias_map(self) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for entry in self.contract_aliases.replace('\n', ',').split(','):
+            source, separator, target = entry.partition('=')
+            if not separator:
+                continue
+            source_asset = _asset_token(source)
+            target_asset = _asset_token(target)
+            if source_asset and target_asset and source_asset != target_asset:
+                result[f'{source_asset}USDT'] = f'{target_asset}USDT'
+        return result
+
+
+def _asset_token(value: str) -> str:
+    normalized = ''.join(char for char in str(value or '').upper() if char.isalnum())
+    return normalized[:-4] if normalized.endswith('USDT') else normalized
 
 
 @lru_cache

@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -9,7 +10,7 @@ from fastapi.responses import HTMLResponse
 
 truststore.inject_into_ssl()
 
-from .ai import DeepSeekAnalyzer, is_current_signal_candidate, should_cancel_prior_signal
+from .ai import DeepSeekAnalyzer, build_signal_evidence, is_current_signal_candidate, should_cancel_prior_signal
 from .analytics import OutcomeTracker
 from .config import get_settings
 from .dashboard import dashboard_html
@@ -24,6 +25,7 @@ from .source_performance import evaluate_source_pre_detection
 from .store import Store
 from .viability import LIFECYCLE_TYPES
 from .viability_ui import viability_ui_injection
+from .vision import GeminiImageExtractor, image_evidence_text
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
@@ -35,6 +37,7 @@ market = BinanceFuturesPriceFeed(
     rest_base=settings.binance_futures_rest_base,
 )
 ai = DeepSeekAnalyzer(settings.deepseek_api_key, settings.deepseek_base_url, settings.deepseek_model)
+vision = GeminiImageExtractor(settings.gemini_api_key, settings.gemini_model, settings.image_analysis_enabled)
 signals = SignalEngine(settings.min_source_score)
 paper = FuturesPaperExecutor(
     settings.starting_cash_usdt,
@@ -43,6 +46,7 @@ paper = FuturesPaperExecutor(
     fee_rate=settings.paper_fee_rate,
     slippage_rate=settings.paper_slippage_rate,
     leverage=settings.paper_leverage,
+    maintenance_margin_rate=settings.paper_maintenance_margin_rate,
 )
 
 if settings.threads_provider.strip().lower() == 'official':
@@ -51,6 +55,7 @@ if settings.threads_provider.strip().lower() == 'official':
         watchlist=settings.watchlist,
         api_base=settings.threads_api_base,
         poll_seconds=settings.threads_poll_seconds,
+        poll_concurrency=settings.threads_poll_concurrency,
         max_post_age_seconds=settings.threads_max_post_age_seconds,
     )
 else:
@@ -58,12 +63,15 @@ else:
         cli_path=settings.threads_cli_path,
         watchlist=settings.watchlist,
         poll_seconds=settings.threads_poll_seconds,
+        poll_concurrency=settings.threads_poll_concurrency,
         fetch_limit=settings.threads_fetch_limit,
         max_post_age_seconds=settings.threads_max_post_age_seconds,
     )
 
 outcomes = OutcomeTracker(store, market)
 active_candidates: dict[int, dict] = {}
+candidate_locks: dict[int, asyncio.Lock] = {}
+last_funding_poll_at: datetime | None = None
 
 
 def _normalize_watchlist(values: list[str]) -> list[str]:
@@ -88,9 +96,13 @@ def _base_runtime_settings() -> dict:
         'paper_fee_rate': float(settings.paper_fee_rate),
         'paper_slippage_rate': float(settings.paper_slippage_rate),
         'paper_leverage': float(settings.paper_leverage),
+        'execution_mode': settings.execution_mode if settings.execution_mode in {'paper', 'shadow'} else 'paper',
         'threads_poll_seconds': int(settings.threads_poll_seconds),
+        'threads_poll_concurrency': int(settings.threads_poll_concurrency),
+        'contract_aliases': settings.contract_alias_map,
         'threads_fetch_limit': int(settings.threads_fetch_limit),
         'threads_max_post_age_seconds': int(settings.threads_max_post_age_seconds),
+        'entry_watch_seconds': int(settings.entry_watch_seconds),
         'threads_watchlist': list(settings.watchlist),
         'analytics_snapshot_seconds': int(settings.analytics_snapshot_seconds),
         'entry_max_deviation_pct': float(settings.entry_max_deviation_pct),
@@ -105,6 +117,8 @@ def _apply_runtime_settings(values: dict) -> None:
     values.pop('no_entry_max_age_seconds', None)
     if 'threads_watchlist' in values:
         values['threads_watchlist'] = _normalize_watchlist(values['threads_watchlist'])
+    if 'contract_aliases' in values:
+        values['contract_aliases'] = _normalize_contract_aliases(values['contract_aliases'])
 
     runtime_values.update(values)
     signals.min_score = float(runtime_values['min_source_score'])
@@ -116,6 +130,7 @@ def _apply_runtime_settings(values: dict) -> None:
 
     social.watchlist = list(runtime_values['threads_watchlist'])
     social.poll_seconds = max(5, int(runtime_values['threads_poll_seconds']))
+    social.poll_concurrency = max(1, min(int(runtime_values['threads_poll_concurrency']), 12))
     if hasattr(social, 'fetch_limit'):
         social.fetch_limit = max(1, min(int(runtime_values['threads_fetch_limit']), 50))
     if hasattr(social, 'max_post_age_seconds'):
@@ -159,12 +174,27 @@ def _asset_symbol(asset: str) -> str | None:
     return f'{value}USDT'
 
 
+def _normalize_contract_aliases(values: dict[str, str]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for source, target in values.items():
+        source_symbol = _asset_symbol(source)
+        target_symbol = _asset_symbol(target)
+        if source_symbol and target_symbol and source_symbol != target_symbol:
+            result[source_symbol] = target_symbol
+    return result
+
+
 def _within_threads_age_window(post_time: datetime, now: datetime | None = None) -> bool:
     now = now or datetime.now(timezone.utc)
     max_age = max(0, int(runtime_values['threads_max_post_age_seconds']))
     if max_age == 0:
         return True
     return (now - post_time).total_seconds() <= max_age
+
+
+def _is_watchable_entry_plan(signal) -> bool:
+    plan = signal.analysis.trade_plan
+    return plan.entry_kind != 'market_now' and (plan.entry_low is not None or plan.entry_high is not None)
 
 
 async def _assess_candidate(candidate: dict, current_snapshot=None):
@@ -183,6 +213,9 @@ async def _assess_candidate(candidate: dict, current_snapshot=None):
         now - timedelta(minutes=16),
     )
     bars, history_truncated = await market.mark_price_klines(signal.symbol, history_start, now)
+    indicator_bars, _ = await market.mark_price_klines(
+        signal.symbol, now - timedelta(hours=12), now, interval='15m', max_history_minutes=12 * 60,
+    )
     source_plan = signal.analysis.trade_plan
     source_reference_plan = derive_raeved_plan(
         side=side,
@@ -224,15 +257,24 @@ async def _assess_candidate(candidate: dict, current_snapshot=None):
         source_entry_kind=source_plan.entry_kind,
         raeved_plan=source_reference_plan,
         bars=bars,
+        indicator_bars=indicator_bars,
         max_chase_pct=float(runtime_values['entry_max_deviation_pct']) * 100.0,
         now=now,
         history_truncated=history_truncated,
     )
     candidate['adaptive_plan'] = assessment.raeved_plan
+    candidate['latest_bars'] = bars
     return assessment
 
 
 async def _evaluate_candidate(signal_id: int) -> None:
+    """Evaluate one signal at a time, even when ingestion and the monitor overlap."""
+    lock = candidate_locks.setdefault(signal_id, asyncio.Lock())
+    async with lock:
+        await _evaluate_candidate_locked(signal_id)
+
+
+async def _evaluate_candidate_locked(signal_id: int) -> None:
     candidate = active_candidates.get(signal_id)
     if not candidate or candidate.get('executed'):
         return
@@ -240,7 +282,11 @@ async def _evaluate_candidate(signal_id: int) -> None:
     post = candidate['post']
     now = datetime.now(timezone.utc)
     post_time = _parse_datetime(post.created_at) or now
-    if not _within_threads_age_window(post_time, now):
+    within_post_window = _within_threads_age_window(post_time, now)
+    extended_watch = _is_watchable_entry_plan(candidate['signal']) and (
+        (now - post_time).total_seconds() <= int(runtime_values['entry_watch_seconds'])
+    )
+    if not within_post_window and not extended_watch:
         active_candidates.pop(signal_id, None)
         return
 
@@ -251,7 +297,34 @@ async def _evaluate_candidate(signal_id: int) -> None:
     assessment = await _assess_candidate(candidate, snapshot)
     if assessment is None:
         return
+    if not within_post_window:
+        plan = signal.analysis.trade_plan
+        low = min(value for value in (plan.entry_low, plan.entry_high) if value is not None)
+        high = max(value for value in (plan.entry_low, plan.entry_high) if value is not None)
+        source_state = evaluate_source_pre_detection(
+            side=candidate['call_side'], post_created_at=post.created_at, seen_at=now,
+            post_price=candidate.get('source_time_price'), seen_price=snapshot.price,
+            entry_low=low, entry_high=high, entry_kind=plan.entry_kind,
+            targets=plan.targets, stop_loss=plan.stop_loss, bars=candidate.get('latest_bars'),
+        )
+        if source_state.stop_loss_touched or source_state.tp_hit_count or not (low <= snapshot.price <= high):
+            active_candidates.pop(signal_id, None)
+            return
     candidate['last_assessment'] = assessment
+    await store.save_signal_decision(
+        signal_id,
+        signal.evidence.model_dump(mode='json'),
+        {
+            'symbol': signal.symbol,
+            'mark_price': snapshot.price,
+            'mark_time': snapshot.event_time.isoformat(),
+            'source_time_price': candidate.get('source_time_price'),
+            'baseline_price': candidate.get('baseline_price'),
+            'source_score': signal.score,
+            'indicators': assessment.indicators.model_dump(),
+        },
+        assessment.model_dump(),
+    )
 
     viability = assessment.viability
     terminal = {'update_only'}
@@ -273,13 +346,43 @@ async def _evaluate_candidate(signal_id: int) -> None:
     if execution_plan is None or not execution_plan.valid:
         return
 
+    if candidate.get('has_image_evidence') and not settings.image_execution_enabled:
+        candidate['executed'] = True
+        active_candidates.pop(signal_id, None)
+        log.info('Image-derived shadow decision recorded for %s; paper execution remains disabled', signal.symbol)
+        return
+
+    if runtime_values['execution_mode'] == 'shadow':
+        await store.create_shadow_plan(
+            signal_id, signal.symbol, candidate['call_side'], execution_plan.model_dump(),
+        )
+        candidate['executed'] = True
+        active_candidates.pop(signal_id, None)
+        log.info('SHADOW decision recorded for %s; no paper lot opened', signal.symbol)
+        return
+
     execution_signal = signal.model_copy(update={'side': candidate['call_side']})
     prices = {k.upper(): v.price for k, v in market.latest.items()}
+    equity = paper.portfolio.equity(prices)
+    if await store.daily_loss_limit_reached(
+        equity,
+        settings.starting_cash_usdt,
+        settings.max_daily_loss_pct,
+        now,
+    ):
+        log.warning('Daily-loss circuit breaker blocked %s for signal %s', signal.symbol, signal_id)
+        return
+
+    previous_portfolio = copy.deepcopy(paper.portfolio)
     trade = paper.simulate(execution_signal, snapshot.price, prices, execution_plan=execution_plan)
     if not trade:
         return
 
-    await store.save_trade(trade)
+    try:
+        await store.save_trade_and_account_state(trade, paper.state_dump())
+    except Exception:
+        paper.portfolio = previous_portfolio
+        raise
     candidate['executed'] = True
     active_candidates.pop(signal_id, None)
     log.info(
@@ -299,8 +402,16 @@ async def _manage_paper_exits() -> None:
     prices = {k.upper(): v.price for k, v in market.latest.items()}
     if not prices or not paper.portfolio.open_lots:
         return
-    for exit_event in paper.manage_exit_triggers(prices):
-        await store.save_exit(exit_event)
+    previous_portfolio = copy.deepcopy(paper.portfolio)
+    exits = paper.manage_exit_triggers(prices)
+    if not exits:
+        return
+    try:
+        await store.save_exits_and_account_state(exits, paper.state_dump())
+    except Exception:
+        paper.portfolio = previous_portfolio
+        raise
+    for exit_event in exits:
         log.info(
             'FUTURES PAPER EXIT %s %s %s%s qty=%s trigger=%s fill=%s realized=%s',
             exit_event.position_side,
@@ -312,6 +423,34 @@ async def _manage_paper_exits() -> None:
             exit_event.fill_price,
             exit_event.realized_pnl_usdt,
         )
+
+
+async def _manage_funding() -> None:
+    """Apply published funding no more than once a minute for open contracts."""
+    global last_funding_poll_at
+    now = datetime.now(timezone.utc)
+    if last_funding_poll_at and (now - last_funding_poll_at).total_seconds() < 60:
+        return
+    last_funding_poll_at = now
+    prices = {key.upper(): value.price for key, value in market.latest.items()}
+    for symbol in list(paper.portfolio.open_lots):
+        mark = prices.get(symbol)
+        if not mark or mark <= 0:
+            continue
+        rates = await market.funding_rates(symbol, now - timedelta(hours=9), now)
+        previous_portfolio = copy.deepcopy(paper.portfolio)
+        events = []
+        for funding_time, rate in rates:
+            events.extend(paper.apply_funding(symbol, rate, funding_time, mark))
+        if not events:
+            continue
+        try:
+            await store.save_funding_and_account_state(events, paper.state_dump())
+        except Exception:
+            paper.portfolio = previous_portfolio
+            raise
+        for event in events:
+            log.info('FUTURES PAPER FUNDING %s %s rate=%s payment=%s', event.position_side, event.symbol, event.funding_rate, event.payment_usdt)
 
 
 async def process_post(post: SocialPost) -> None:
@@ -332,7 +471,8 @@ async def process_post(post: SocialPost) -> None:
 
     ai_started_at = datetime.now(timezone.utc)
     try:
-        analysis = await ai.analyze(post)
+        image_evidence = await vision.extract(post)
+        analysis = await ai.analyze(post, image_evidence_text(image_evidence))
     except Exception:
         log.exception('AI analysis failed for post %s', post.id)
         return
@@ -374,6 +514,11 @@ async def process_post(post: SocialPost) -> None:
         return
 
     for signal in built_signals:
+        signal = signal.model_copy(update={'evidence': build_signal_evidence(post, signal, image_evidence)})
+        aliased_symbol = runtime_values['contract_aliases'].get(signal.symbol, signal.symbol)
+        if aliased_symbol != signal.symbol:
+            log.info('Using operator-approved contract alias %s -> %s for post %s', signal.symbol, aliased_symbol, post.id)
+            signal = signal.model_copy(update={'symbol': aliased_symbol})
         signal_id = await store.save_signal(signal)
         snap = await market.ensure_price(signal.symbol)
         price_ready_at = datetime.now(timezone.utc) if snap else None
@@ -416,6 +561,7 @@ async def process_post(post: SocialPost) -> None:
             'source_pre_detection': None,
             'adaptive_plan': None,
             'executed': False,
+            'has_image_evidence': bool(image_evidence),
         }
         await _evaluate_candidate(signal_id)
 
@@ -429,6 +575,20 @@ async def _candidate_loop() -> None:
             raise
         except Exception:
             log.exception('Paper TP/SL management failed')
+
+        try:
+            await store.advance_shadow_plans({key.upper(): value.price for key, value in market.latest.items()})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception('Shadow plan lifecycle management failed')
+
+        try:
+            await _manage_funding()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception('Paper funding accounting failed')
 
         ids = list(active_candidates)
 
@@ -495,6 +655,7 @@ def _portfolio_payload() -> dict:
                 'current_notional_usdt': lot_qty * current_price,
                 'unrealized_pnl_usdt': lot_unrealized,
                 'targets_hit': lot.get('targets_hit', 0),
+                'liquidation_price': lot.get('liquidation_price'),
                 'execution_plan': lot.get('execution_plan'),
             })
             key = username.lower()
@@ -540,6 +701,7 @@ def _portfolio_payload() -> dict:
         'pnl_usdt': equity - settings.starting_cash_usdt,
         'pnl_pct': ((equity / settings.starting_cash_usdt) - 1) * 100 if settings.starting_cash_usdt else 0,
         'realized_pnl_usdt': paper.portfolio.realized_pnl_usdt,
+        'funding_pnl_usdt': paper.portfolio.funding_pnl_usdt,
         'unrealized_pnl_usdt': unrealized,
         'open_position_count': len(positions),
         'open_fill_count': sum(int(position['open_fill_count']) for position in positions),
@@ -568,6 +730,7 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
         starts[symbol] = wanted if previous is None else min(previous, wanted)
 
     histories: dict[str, tuple[list[dict], bool]] = {}
+    indicator_histories: dict[str, list[dict]] = {}
     snapshots = {}
     semaphore = asyncio.Semaphore(6)
 
@@ -575,6 +738,9 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
         async with semaphore:
             snapshots[symbol] = await market.ensure_price(symbol)
             histories[symbol] = await market.mark_price_klines(symbol, start, now)
+            indicator_histories[symbol], _ = await market.mark_price_klines(
+                symbol, now - timedelta(hours=12), now, interval='15m', max_history_minutes=12 * 60,
+            )
 
     await asyncio.gather(*(fetch_history(symbol, start) for symbol, start in starts.items()))
 
@@ -628,6 +794,7 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
             source_entry_kind=source_entry_kind,
             raeved_plan=source_reference_plan,
             bars=bars,
+            indicator_bars=indicator_histories.get(symbol),
             max_chase_pct=float(runtime_values['entry_max_deviation_pct']) * 100.0,
             now=now,
             history_truncated=truncated,
@@ -679,21 +846,39 @@ async def lifespan(app: FastAPI):
     await store.init()
     persisted = await store.get_runtime_settings()
     _apply_runtime_settings(persisted)
+    account_state = await store.get_paper_account_state()
+    if account_state is not None:
+        try:
+            paper.restore_state(account_state)
+            log.info('Restored paper account with %s open lots', sum(
+                len(lots) for lots in paper.portfolio.open_lots.values()
+            ))
+        except (TypeError, ValueError, KeyError):
+            log.exception('Ignoring malformed persisted paper account state')
+    # Runtime settings are authoritative for risk calculations after recovery.
+    paper.leverage = float(runtime_values['paper_leverage'])
 
     market_task = asyncio.create_task(market.run(), name='futures-market-feed')
     social_task = asyncio.create_task(social.run(process_post), name='threads-poller')
     equity_task = asyncio.create_task(_record_equity_loop(), name='equity-recorder')
     candidate_task = asyncio.create_task(_candidate_loop(), name='signal-candidate-monitor')
     app.state.tasks = [market_task, social_task, equity_task, candidate_task]
+    resumed = await outcomes.resume_pending()
+    if resumed:
+        log.info('Resumed %s incomplete outcome trackers after restart', resumed)
     yield
     for task in app.state.tasks:
         task.cancel()
     await asyncio.gather(*app.state.tasks, return_exceptions=True)
     active_candidates.clear()
+    candidate_locks.clear()
+    global last_funding_poll_at
+    last_funding_poll_at = None
     await outcomes.close()
     await social.close()
     await market.close()
     await ai.close()
+    await vision.close()
 
 
 app = FastAPI(title='Raeved Crypto Futures Flow', version='0.12.0', lifespan=lifespan)
@@ -717,6 +902,7 @@ async def health() -> dict:
         'min_execution_rr': float(runtime_values['min_execution_rr']),
         'signal_threshold': float(runtime_values['min_signal_score']),
         'paper_leverage': paper.leverage,
+        'execution_mode': runtime_values['execution_mode'],
         'threads_max_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
         'research_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
         'entry_max_deviation_pct': float(runtime_values['entry_max_deviation_pct']),
@@ -725,6 +911,7 @@ async def health() -> dict:
         'freshness_policy': 'THREADS_MAX_POST_AGE_SECONDS-only',
         'position_attribution': 'open-signal-lots-with-execution-plans',
         'position_management': 'per-lot-tp-scaleout+sl-close',
+        'liquidation_model': 'simplified-isolated-maintenance-margin',
         'active_candidates': len(active_candidates),
         'adaptive_plan_policy': 'current-binance-price+1m-ATR+recent-structure+1R/2R/3R',
     }
@@ -754,6 +941,7 @@ async def analytics(
     min_score: float = Query(default=0, ge=0, le=100),
 ) -> dict:
     data = await store.analytics(window_hours=window_hours, source=source, min_score=min_score)
+    data['shadow_plan_lifecycle'] = await store.shadow_plan_analytics(window_hours)
     await _enrich_recent_viability(data)
     portfolio = _portfolio_payload()
     data['portfolio'] = portfolio
@@ -793,8 +981,8 @@ async def get_runtime_settings_endpoint() -> dict:
         },
         'not_yet_enforced': {
             'max_daily_loss_pct': settings.max_daily_loss_pct,
-            'liquidation_model': 'not implemented',
-            'funding_payments': 'not implemented',
+            'liquidation_model': 'simplified isolated-margin approximation; not Binance bracket-exact',
+            'funding_payments': 'published Binance funding settlements for open lots; no projected funding',
             'candidate_restart_reconstruction': 'not implemented',
             'open_position_restart_reconstruction': 'not implemented',
         },

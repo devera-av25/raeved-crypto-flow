@@ -162,6 +162,7 @@ Validated hot updates include:
 
 - Threads watchlist
 - Threads polling interval
+- Threads polling concurrency (bounded at 12 profile fetches)
 - Threads fetch limit
 - Research post-age window
 - Minimum signal score
@@ -223,6 +224,7 @@ THREADS_PROVIDER=cli
 THREADS_CLI_PATH=/Users/your-user/go/bin/th
 THREADS_WATCHLIST=incomes_sharks,gorillacryptox,alexandrosnguyen.real
 THREADS_POLL_SECONDS=15
+THREADS_POLL_CONCURRENCY=6
 THREADS_FETCH_LIMIT=20
 THREADS_MAX_POST_AGE_SECONDS=3600
 MIN_SIGNAL_SCORE=75

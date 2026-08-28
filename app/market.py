@@ -204,14 +204,14 @@ class BinanceFuturesPriceFeed:
         start: datetime,
         end: datetime | None = None,
         *,
+        interval: str = '1m',
         cache_ttl_seconds: float = 10.0,
         max_history_minutes: int = 1440,
     ) -> tuple[list[dict], bool]:
-        """Return recent one-minute USD-M mark-price bars for viability analysis.
+        """Return recent USD-M mark-price bars for viability analysis.
 
-        Binance allows at most 1500 rows on this endpoint. Raeved intentionally
-        caps path reconstruction to 24 hours because the product's current
-        ingestion window is short and live viability is the primary use case.
+        Binance allows at most 1500 rows on this endpoint. The caller controls
+        the lookback cap; 1m path reconstruction normally remains at 24 hours.
         ``history_truncated`` tells callers not to overstate TP/SL path certainty
         if an older dashboard signal exceeds that reconstruction window.
         """
@@ -226,14 +226,17 @@ class BinanceFuturesPriceFeed:
         if start_dt > end_dt:
             start_dt = end_dt
 
-        history_floor = end_dt - timedelta(minutes=max(1, min(int(max_history_minutes), 1490)))
+        interval_minutes = {'1m': 1, '3m': 3, '5m': 5, '15m': 15, '30m': 30, '1h': 60}.get(interval)
+        if interval_minutes is None:
+            raise ValueError(f'Unsupported mark-price kline interval: {interval}')
+        history_floor = end_dt - timedelta(minutes=max(1, min(int(max_history_minutes), 1490 * interval_minutes)))
         history_truncated = start_dt < history_floor
         effective_start = max(start_dt, history_floor)
         start_ms = int(effective_start.timestamp() * 1000)
         end_ms = int(end_dt.timestamp() * 1000)
-        span_minutes = max(1, int((end_dt - effective_start).total_seconds() / 60.0) + 2)
-        request_limit = min(1500, span_minutes)
-        key = symbol.lower()
+        span_bars = max(1, int((end_dt - effective_start).total_seconds() / (60.0 * interval_minutes)) + 2)
+        request_limit = min(1500, span_bars)
+        key = f'{symbol.lower()}:{interval}'
 
         loop = asyncio.get_running_loop()
         cached = self._kline_cache.get(key)
@@ -254,7 +257,7 @@ class BinanceFuturesPriceFeed:
                 '/fapi/v1/markPriceKlines',
                 params={
                     'symbol': symbol.upper(),
-                    'interval': '1m',
+                    'interval': interval,
                     'startTime': start_ms,
                     'endTime': end_ms,
                     'limit': request_limit,
@@ -297,6 +300,44 @@ class BinanceFuturesPriceFeed:
             'bars': bars,
         }
         return bars, history_truncated
+
+    async def funding_rates(
+        self,
+        symbol: str,
+        start: datetime,
+        end: datetime | None = None,
+    ) -> list[tuple[datetime, float]]:
+        """Fetch published USD-M funding settlements for paper accounting."""
+        end = end or datetime.now(timezone.utc)
+        start = start.astimezone(timezone.utc) if start.tzinfo else start.replace(tzinfo=timezone.utc)
+        end = end.astimezone(timezone.utc) if end.tzinfo else end.replace(tzinfo=timezone.utc)
+        try:
+            response = await self.client.get(
+                '/fapi/v1/fundingRate',
+                params={
+                    'symbol': symbol.upper(),
+                    'startTime': int(start.timestamp() * 1000),
+                    'endTime': int(end.timestamp() * 1000),
+                    'limit': 100,
+                },
+            )
+            if response.status_code in {400, 404}:
+                return []
+            response.raise_for_status()
+            payload = response.json()
+        except httpx.HTTPError:
+            log.exception('Funding-rate lookup failed for %s', symbol.upper())
+            return []
+        rates: list[tuple[datetime, float]] = []
+        if isinstance(payload, list):
+            for item in payload:
+                try:
+                    rate = float(item['fundingRate'])
+                    at = datetime.fromtimestamp(int(item['fundingTime']) / 1000, tz=timezone.utc)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                rates.append((at, rate))
+        return rates
 
     async def ensure_price(self, symbol: str) -> MarketSnapshot | None:
         """Resolve a USD-M contract and guarantee a reasonably fresh baseline."""

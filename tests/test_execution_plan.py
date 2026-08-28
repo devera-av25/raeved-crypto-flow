@@ -226,3 +226,30 @@ def test_long_and_short_same_symbol_keep_independent_tp_sl_lifecycles():
     assert remaining[0]['trade_id'] == long_trade.id
     assert remaining[0]['side'] == 'LONG'
     assert remaining[0]['targets_hit'] == 1
+
+
+def test_leveraged_lot_is_closed_when_simplified_liquidation_level_is_crossed():
+    engine = SignalEngine(min_score=0)
+    signal = engine.build(
+        'liq-long', 'source',
+        AIAnalysis(relevant=True, assets=['BTC'], direction='bullish', confidence=1, impact=1, urgency=1, risk=0),
+    )[0]
+    paper = FuturesPaperExecutor(
+        starting_cash=10_000,
+        max_position_pct=.10,
+        max_asset_exposure_pct=.50,
+        fee_rate=0,
+        slippage_rate=0,
+        leverage=10,
+        maintenance_margin_rate=.005,
+    )
+    plan = build_execution_plan(_derived('LONG'), side='LONG', fill_price=100, minimum_rr=1)
+    trade = paper.simulate(signal, 100, {'BTCUSDT': 100}, execution_plan=plan)
+
+    assert trade is not None
+    assert paper.portfolio.open_lots['BTCUSDT'][0]['liquidation_price'] == 90.5
+    exits = paper.manage_exit_triggers({'BTCUSDT': 90.4})
+
+    assert len(exits) == 1
+    assert exits[0].trigger_type == 'LIQ'
+    assert 'BTCUSDT' not in paper.portfolio.open_lots

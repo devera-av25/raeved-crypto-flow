@@ -6,6 +6,7 @@ import pytest
 import app.analytics as analytics_module
 from app.analytics import OutcomeTracker
 from app.models import AIAnalysis, MarketSnapshot, Signal, SocialPost, TradePlanExtraction
+from app.paper import FuturesPaperExecutor, SignalEngine
 from app.store import Store
 
 
@@ -94,6 +95,8 @@ async def test_signal_outcome_analytics_tracks_returns_latency_and_trade_plan(tm
     assert data['latency']['detection_avg_s'] == 5.0
     assert data['latency']['ai_avg_s'] == 1.0
     assert data['equity_curve'][-1]['equity_usdt'] == 100500.0
+    assert data['validation']['completed_actionable_30m'] == 0
+    assert data['validation']['live_execution_supported'] is False
 
     recent = data['recent_outcomes'][0]
     assert recent['call_side'] == 'LONG'
@@ -110,6 +113,61 @@ async def test_signal_outcome_analytics_tracks_returns_latency_and_trade_plan(tm
     assert recent['source_time_price_method'] == 'agg_trade_at_or_before_post'
     assert recent['source_to_detection_return_pct'] == 1.010101
     assert recent['detection_delay_s'] == 5.0
+
+
+@pytest.mark.asyncio
+async def test_paper_trade_and_account_state_are_restorable_atomically(tmp_path):
+    store = Store(str(tmp_path / 'paper-state.db'))
+    await store.init()
+    engine = SignalEngine(min_score=0)
+    analysis = AIAnalysis(relevant=True, assets=['BTC'], direction='bullish', confidence=1, impact=1, urgency=1, risk=0)
+    signal = engine.build('paper-post', 'source', analysis)[0]
+    executor = FuturesPaperExecutor(10000, .10, .50, fee_rate=0, slippage_rate=0)
+    trade = executor.simulate(signal, 100, {'BTCUSDT': 100})
+
+    assert trade is not None
+    await store.save_trade_and_account_state(trade, executor.state_dump())
+    state = await store.get_paper_account_state()
+    restored = FuturesPaperExecutor(1, .10, .50)
+    restored.restore_state(state)
+
+    assert restored.portfolio.cash_usdt == executor.portfolio.cash_usdt
+    assert restored.portfolio.open_lots == executor.portfolio.open_lots
+    assert restored.portfolio.positions == executor.portfolio.positions
+
+
+@pytest.mark.asyncio
+async def test_daily_loss_limit_uses_first_equity_snapshot_of_utc_day(tmp_path):
+    store = Store(str(tmp_path / 'daily-loss.db'))
+    await store.init()
+    await store.save_equity_snapshot(1000, 1000, {})
+
+    assert await store.daily_loss_limit_reached(979, 1000, .02) is True
+    assert await store.daily_loss_limit_reached(980, 1000, .02) is True
+    assert await store.daily_loss_limit_reached(981, 1000, .02) is False
+
+
+@pytest.mark.asyncio
+async def test_signal_decision_snapshot_persists_evidence_features_and_gates(tmp_path):
+    store = Store(str(tmp_path / 'decision.db'))
+    await store.init()
+
+    await store.save_signal_decision(
+        7,
+        {'direction': [{'text': 'LONG'}]},
+        {'mark_price': 100.0, 'symbol': 'BTCUSDT'},
+        {'execution_ok': True, 'viability_score': 82.0},
+    )
+
+    import aiosqlite
+    async with aiosqlite.connect(store.path) as db:
+        row = await (await db.execute(
+            'SELECT evidence_json, market_features_json, gate_results_json FROM signal_decisions WHERE signal_id = 7'
+        )).fetchone()
+    assert row is not None
+    assert 'LONG' in row[0]
+    assert 'BTCUSDT' in row[1]
+    assert '82.0' in row[2]
 
 
 @pytest.mark.asyncio
@@ -220,7 +278,7 @@ async def test_outcome_tracker_tracks_source_time_and_refreshes_detection_horizo
 
     market = FakeMarket()
     tracker = OutcomeTracker(store, market)
-    monkeypatch.setattr(analytics_module, 'OUTCOME_WINDOWS', ((0, '30s'), (0, '1m'), (0, '5m'), (0, '15m')))
+    monkeypatch.setattr(analytics_module, 'OUTCOME_WINDOWS', ((0, '30s'), (0, '1m'), (0, '5m'), (0, '15m'), (0, '30m')))
 
     await tracker.register(
         signal_id=signal_id,
@@ -238,7 +296,7 @@ async def test_outcome_tracker_tracks_source_time_and_refreshes_detection_horizo
     recent = data['recent_outcomes'][0]
 
     assert market.historical_calls == 1
-    assert market.calls == 4
+    assert market.calls == 5
     assert recent['entry_kind'] == 'market_now'
     assert recent['source_time_price'] == 98.0
     assert recent['baseline_price'] == 100.0
@@ -250,6 +308,7 @@ async def test_outcome_tracker_tracks_source_time_and_refreshes_detection_horizo
     assert data['horizons']['1m']['avg_pct'] == 3.0
     assert data['horizons']['5m']['avg_pct'] == 4.0
     assert data['horizons']['15m']['avg_pct'] == 5.0
+    assert data['horizons']['30m']['avg_pct'] == 6.0
 
 
 @pytest.mark.asyncio
@@ -272,3 +331,20 @@ async def test_runtime_settings_persist_and_reset(tmp_path):
 
     await store.clear_runtime_settings()
     assert await store.get_runtime_settings() == {}
+
+
+@pytest.mark.asyncio
+async def test_analytics_preserves_recorded_indicator_context_at_decision_time(tmp_path):
+    store = Store(str(tmp_path / 'indicators.db'))
+    await store.init()
+    signal = Signal(
+        post_id='indicator-post', username='source_a', symbol='BTCUSDT', side='LONG',
+        score=80, reason='trade_signal: bullish', analysis=AIAnalysis(relevant=True, direction='bullish'),
+    )
+    signal_id = await store.save_signal(signal)
+    indicators = {'timeframe': '15m', 'rsi_14': 57.2, 'macd_state': 'bullish'}
+    await store.save_signal_decision(signal_id, {}, {'indicators': indicators}, {})
+
+    data = await store.analytics(window_hours=24)
+
+    assert data['recent_outcomes'][0]['decision_indicators'] == indicators

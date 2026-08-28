@@ -15,6 +15,20 @@ class SocialPost(BaseModel):
     created_at: datetime
     detected_at: datetime = Field(default_factory=utc_now)
     url: str | None = None
+    media_type: str | None = None
+    media_urls: list[str] = Field(default_factory=list)
+
+
+class ImageEvidence(BaseModel):
+    media_url: str
+    sha256: str
+    visible_text: str = ''
+    assets: list[str] = Field(default_factory=list)
+    direction: Literal['bullish', 'bearish', 'neutral'] = 'neutral'
+    entries: list[float] = Field(default_factory=list)
+    targets: list[float] = Field(default_factory=list)
+    stop_loss: float | None = None
+    extraction_confidence: float = Field(default=0, ge=0, le=1)
 
 
 class MarketSnapshot(BaseModel):
@@ -64,6 +78,22 @@ class AIAnalysis(BaseModel):
     trade_plan: TradePlanExtraction = Field(default_factory=TradePlanExtraction)
 
 
+class EvidenceSnippet(BaseModel):
+    """Literal source-text evidence supporting one extracted signal fact."""
+
+    claim: str
+    text: str
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+
+
+class SignalEvidence(BaseModel):
+    asset: list[EvidenceSnippet] = Field(default_factory=list)
+    direction: list[EvidenceSnippet] = Field(default_factory=list)
+    plan: list[EvidenceSnippet] = Field(default_factory=list)
+    image: list[ImageEvidence] = Field(default_factory=list)
+
+
 class Signal(BaseModel):
     post_id: str
     username: str
@@ -72,6 +102,7 @@ class Signal(BaseModel):
     score: float
     reason: str
     analysis: AIAnalysis
+    evidence: SignalEvidence = Field(default_factory=SignalEvidence)
     created_at: datetime = Field(default_factory=utc_now)
 
 
@@ -98,12 +129,24 @@ class PaperExit(BaseModel):
     symbol: str
     position_side: Literal['LONG', 'SHORT']
     quantity: float
-    trigger_type: Literal['TP', 'SL']
+    trigger_type: Literal['TP', 'SL', 'LIQ']
     trigger_index: int | None = None
     trigger_price: float
     fill_price: float
     fee_usdt: float
     realized_pnl_usdt: float
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class PaperFunding(BaseModel):
+    id: str
+    parent_trade_id: str
+    symbol: str
+    position_side: Literal['LONG', 'SHORT']
+    funding_rate: float
+    mark_price: float
+    payment_usdt: float
+    funding_time: datetime
     created_at: datetime = Field(default_factory=utc_now)
 
 
@@ -120,10 +163,14 @@ class RuntimeSettingsUpdate(BaseModel):
     paper_fee_rate: float | None = Field(default=None, ge=0, le=0.05)
     paper_slippage_rate: float | None = Field(default=None, ge=0, le=0.05)
     paper_leverage: float | None = Field(default=None, ge=1, le=20)
+    execution_mode: Literal['paper', 'shadow'] | None = None
     threads_poll_seconds: int | None = Field(default=None, ge=5, le=3600)
+    threads_poll_concurrency: int | None = Field(default=None, ge=1, le=12)
+    contract_aliases: dict[str, str] | None = None
     threads_fetch_limit: int | None = Field(default=None, ge=1, le=50)
     # Sole post-age freshness gate for both ingestion and execution consideration.
     threads_max_post_age_seconds: int | None = Field(default=None, ge=0, le=86400)
+    entry_watch_seconds: int | None = Field(default=None, ge=300, le=86400)
     threads_watchlist: list[str] | None = None
     analytics_snapshot_seconds: int | None = Field(default=None, ge=5, le=300)
     entry_max_deviation_pct: float | None = Field(default=None, ge=0, le=0.25)

@@ -4,6 +4,7 @@ from typing import Any
 
 from .adaptive_plan import derive_adaptive_plan
 from .derived_plan import RaevedDerivedPlan
+from .indicators import IndicatorContext, market_indicator_context
 from .viability import LIFECYCLE_TYPES, SignalViability, evaluate_signal_viability
 
 
@@ -25,6 +26,7 @@ class DynamicSignalAssessment:
     source_score_floor: float
     viability_threshold: float
     source_gate_ok: bool
+    indicators: IndicatorContext
 
     @property
     def execution_ok(self) -> bool:
@@ -45,6 +47,7 @@ class DynamicSignalAssessment:
         payload['raeved_plan'] = self.raeved_plan.model_dump() if self.raeved_plan else None
         payload['target_basis'] = 'raeved-adaptive' if self.raeved_plan else 'unavailable'
         payload['derived_targets_advisory'] = bool(self.raeved_plan)
+        payload['indicators'] = self.indicators.model_dump()
         return payload
 
 
@@ -65,6 +68,7 @@ def _assessment(
     viability_threshold: float,
     result: SignalViability,
     plan: RaevedDerivedPlan | None,
+    indicator_bars: list[dict] | None,
 ) -> DynamicSignalAssessment:
     source_score = max(0.0, min(100.0, float(source_score)))
     source_score_floor = max(0.0, min(100.0, float(source_score_floor)))
@@ -97,6 +101,7 @@ def _assessment(
         source_score_floor=source_score_floor,
         viability_threshold=viability_threshold,
         source_gate_ok=source_gate_ok,
+        indicators=market_indicator_context(indicator_bars),
     )
 
 
@@ -113,6 +118,7 @@ def evaluate_dynamic_signal(
     source_entry_kind: str,
     raeved_plan: RaevedDerivedPlan | None,
     bars: list[dict] | None,
+    indicator_bars: list[dict] | None = None,
     max_chase_pct: float,
     plan_start_at=None,
     now=None,
@@ -231,4 +237,5 @@ def evaluate_dynamic_signal(
         viability_threshold=viability_threshold,
         result=result,
         plan=plan,
+        indicator_bars=indicator_bars,
     )

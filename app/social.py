@@ -14,6 +14,48 @@ log = logging.getLogger(__name__)
 THREAD_FIELDS = 'id,username,text,timestamp,permalink,media_type,is_quote_post'
 
 
+async def _poll_watchlist_once(
+    watchlist: list[str],
+    concurrency: int,
+    fetch_recent: Callable[[str], Awaitable[list[SocialPost]]],
+    on_post: Callable[[SocialPost], Awaitable[None]],
+    error_message: str,
+) -> None:
+    """Fetch profiles concurrently, then process the resulting posts oldest-first.
+
+    The semaphore applies to profile retrieval only. Processing stays ordered and
+    serial so a large watchlist cannot create an uncontrolled LLM request burst.
+    """
+    semaphore = asyncio.Semaphore(max(1, min(int(concurrency), 12)))
+
+    async def fetch_one(username: str) -> list[SocialPost]:
+        try:
+            async with semaphore:
+                return await fetch_recent(username)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception(error_message, username)
+            return []
+
+    batches = await asyncio.gather(*(fetch_one(username) for username in list(watchlist)))
+    # Each provider returns newest-first. A global sort also gives posts from
+    # different accounts a deterministic chronological order.
+    posts = sorted(
+        (post for batch in batches for post in batch),
+        key=lambda post: (post.created_at, post.id),
+    )
+    for post in posts:
+        try:
+            await on_post(post)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # A malformed post or a transient database/AI failure must not
+            # stop the remaining accounts from being processed this cycle.
+            log.exception('Threads post processing failed for post %s from @%s', post.id, post.username)
+
+
 class ThreadsOfficialProvider:
     """Poll public Threads profiles through Meta's official Threads API.
 
@@ -29,11 +71,13 @@ class ThreadsOfficialProvider:
         watchlist: list[str],
         api_base: str = 'https://graph.threads.net',
         poll_seconds: int = 15,
+        poll_concurrency: int = 6,
         max_post_age_seconds: int = 3600,
     ):
         self.access_token = access_token.strip()
         self.watchlist = watchlist
         self.poll_seconds = max(5, poll_seconds)
+        self.poll_concurrency = max(1, min(int(poll_concurrency), 12))
         self.max_post_age_seconds = max(0, int(max_post_age_seconds))
         headers = {'Authorization': f'Bearer {self.access_token}'} if self.access_token else {}
         self.client = httpx.AsyncClient(
@@ -89,6 +133,8 @@ class ThreadsOfficialProvider:
                     text=item.get('text') or '',
                     created_at=created,
                     url=item.get('permalink') or f'https://www.threads.com/@{username}',
+                    media_type=item.get('media_type'),
+                    media_urls=[str(value) for value in item.get('media_urls', []) if str(value).startswith('https://')],
                 )
             )
         return result
@@ -102,15 +148,17 @@ class ThreadsOfficialProvider:
             return
 
         while True:
-            for username in self.watchlist:
-                try:
-                    for post in reversed(await self.fetch_recent(username)):
-                        await on_post(post)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    log.exception('Threads polling failed for @%s', username)
+            await self.poll_once(on_post)
             await asyncio.sleep(self.poll_seconds)
+
+    async def poll_once(self, on_post: Callable[[SocialPost], Awaitable[None]]) -> None:
+        await _poll_watchlist_once(
+            self.watchlist,
+            self.poll_concurrency,
+            self.fetch_recent,
+            on_post,
+            'Threads polling failed for @%s',
+        )
 
 
 class ThreadsCliProvider:
@@ -127,12 +175,14 @@ class ThreadsCliProvider:
         cli_path: str,
         watchlist: list[str],
         poll_seconds: int = 15,
+        poll_concurrency: int = 6,
         fetch_limit: int = 10,
         max_post_age_seconds: int = 300,
     ):
         self.cli_path = cli_path.strip() or 'th'
         self.watchlist = watchlist
         self.poll_seconds = max(5, poll_seconds)
+        self.poll_concurrency = max(1, min(int(poll_concurrency), 12))
         self.fetch_limit = max(1, min(fetch_limit, 50))
         self.max_post_age_seconds = max(0, max_post_age_seconds)
         self.last_error: str | None = None
@@ -226,6 +276,8 @@ class ThreadsCliProvider:
                     text=item.get('text') or '',
                     created_at=created,
                     url=item.get('permalink') or f'https://www.threads.com/@{username}',
+                    media_type=item.get('media_type'),
+                    media_urls=[str(value) for value in item.get('media_urls', []) if str(value).startswith('https://')],
                 )
             )
 
@@ -244,17 +296,17 @@ class ThreadsCliProvider:
             return
 
         while True:
-            for username in self.watchlist:
-                try:
-                    # fetch_recent is newest-first; process oldest-first so a
-                    # burst of posts is evaluated in chronological order.
-                    for post in reversed(await self.fetch_recent(username)):
-                        await on_post(post)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    log.exception('Threads CLI polling failed for @%s', username)
+            await self.poll_once(on_post)
             await asyncio.sleep(self.poll_seconds)
+
+    async def poll_once(self, on_post: Callable[[SocialPost], Awaitable[None]]) -> None:
+        await _poll_watchlist_once(
+            self.watchlist,
+            self.poll_concurrency,
+            self.fetch_recent,
+            on_post,
+            'Threads CLI polling failed for @%s',
+        )
 
 
 def _parse_timestamp(value: str | None) -> datetime:

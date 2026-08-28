@@ -6,7 +6,7 @@ from statistics import median
 
 import aiosqlite
 
-from .models import PaperExit, PaperTrade, Signal, SocialPost
+from .models import PaperExit, PaperFunding, PaperTrade, Signal, SocialPost
 
 
 HORIZON_COLUMNS = {
@@ -14,6 +14,7 @@ HORIZON_COLUMNS = {
     '1m': ('price_1m', 'return_1m', 'directional_return_1m'),
     '5m': ('price_5m', 'return_5m', 'directional_return_5m'),
     '15m': ('price_15m', 'return_15m', 'directional_return_15m'),
+    '30m': ('price_30m', 'return_30m', 'directional_return_30m'),
 }
 
 
@@ -25,7 +26,10 @@ class Store:
         directory = os.path.dirname(self.path)
         if directory:
             os.makedirs(directory, exist_ok=True)
-        async with aiosqlite.connect(self.path) as db:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
+            await db.execute('PRAGMA journal_mode=WAL')
+            await db.execute('PRAGMA synchronous=NORMAL')
+            await db.execute('PRAGMA busy_timeout=15000')
             await db.executescript('''
                 CREATE TABLE IF NOT EXISTS posts (
                     id TEXT PRIMARY KEY,
@@ -33,7 +37,9 @@ class Store:
                     text TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     detected_at TEXT NOT NULL,
-                    url TEXT
+                    url TEXT,
+                    media_type TEXT,
+                    media_json TEXT NOT NULL DEFAULT '[]'
                 );
                 CREATE TABLE IF NOT EXISTS signals (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -44,7 +50,33 @@ class Store:
                     score REAL NOT NULL,
                     reason TEXT NOT NULL,
                     analysis_json TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS signal_decisions (
+                    signal_id INTEGER PRIMARY KEY,
+                    decision_version TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL,
+                    market_features_json TEXT NOT NULL,
+                    gate_results_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS shadow_plan_lifecycles (
+                    signal_id INTEGER PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    entry_price REAL NOT NULL,
+                    targets_json TEXT NOT NULL,
+                    stop_loss REAL NOT NULL,
+                    weighted_target_rr REAL,
+                    activated_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    targets_hit INTEGER NOT NULL DEFAULT 0,
+                    first_tp_at TEXT,
+                    completed_tp_at TEXT,
+                    stop_at TEXT,
+                    resolved_at TEXT,
+                    updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS trades (
                     id TEXT PRIMARY KEY,
@@ -72,6 +104,17 @@ class Store:
                     fill_price REAL NOT NULL,
                     fee_usdt REAL NOT NULL,
                     realized_pnl_usdt REAL NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS paper_funding_events (
+                    id TEXT PRIMARY KEY,
+                    parent_trade_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    position_side TEXT NOT NULL,
+                    funding_rate REAL NOT NULL,
+                    mark_price REAL NOT NULL,
+                    payment_usdt REAL NOT NULL,
+                    funding_time TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS signal_outcomes (
@@ -107,6 +150,9 @@ class Store:
                     price_15m REAL,
                     return_15m REAL,
                     directional_return_15m REAL,
+                    price_30m REAL,
+                    return_30m REAL,
+                    directional_return_30m REAL,
                     updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS equity_snapshots (
@@ -121,12 +167,18 @@ class Store:
                     value_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS paper_account_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    state_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_posts_detected_at ON posts(detected_at);
                 CREATE INDEX IF NOT EXISTS idx_signals_created_at ON signals(created_at);
                 CREATE INDEX IF NOT EXISTS idx_signals_username ON signals(username);
                 CREATE INDEX IF NOT EXISTS idx_trades_created_at ON trades(created_at);
                 CREATE INDEX IF NOT EXISTS idx_exit_events_created_at ON paper_exit_events(created_at);
                 CREATE INDEX IF NOT EXISTS idx_exit_events_parent_trade ON paper_exit_events(parent_trade_id);
+                CREATE INDEX IF NOT EXISTS idx_funding_events_time ON paper_funding_events(funding_time);
                 CREATE INDEX IF NOT EXISTS idx_outcomes_username ON signal_outcomes(username);
                 CREATE INDEX IF NOT EXISTS idx_outcomes_baseline_at ON signal_outcomes(baseline_at);
                 CREATE INDEX IF NOT EXISTS idx_equity_timestamp ON equity_snapshots(timestamp);
@@ -142,26 +194,44 @@ class Store:
                 'source_time_price_method': 'TEXT',
                 'source_to_detection_return_pct': 'REAL',
                 'source_to_detection_directional_return_pct': 'REAL',
+                'price_30m': 'REAL',
+                'return_30m': 'REAL',
+                'directional_return_30m': 'REAL',
             }
             for name, ddl in migrations.items():
                 if name not in columns:
                     await db.execute(f'ALTER TABLE signal_outcomes ADD COLUMN {name} {ddl}')
+            signal_columns = {
+                row[1] for row in await (await db.execute('PRAGMA table_info(signals)')).fetchall()
+            }
+            if 'evidence_json' not in signal_columns:
+                await db.execute("ALTER TABLE signals ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '{}'")
+            post_columns = {row[1] for row in await (await db.execute('PRAGMA table_info(posts)')).fetchall()}
+            if 'media_type' not in post_columns:
+                await db.execute('ALTER TABLE posts ADD COLUMN media_type TEXT')
+            if 'media_json' not in post_columns:
+                await db.execute("ALTER TABLE posts ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'")
             await db.commit()
 
     async def save_post_if_new(self, post: SocialPost) -> bool:
-        async with aiosqlite.connect(self.path) as db:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
             cur = await db.execute(
-                'INSERT OR IGNORE INTO posts VALUES (?, ?, ?, ?, ?, ?)',
-                (post.id, post.username, post.text, post.created_at.isoformat(), post.detected_at.isoformat(), post.url),
+                '''INSERT OR IGNORE INTO posts (
+                   id, username, text, created_at, detected_at, url, media_type, media_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                (
+                    post.id, post.username, post.text, post.created_at.isoformat(), post.detected_at.isoformat(),
+                    post.url, post.media_type, json.dumps(post.media_urls),
+                ),
             )
             await db.commit()
             return cur.rowcount == 1
 
     async def save_signal(self, signal: Signal) -> int:
-        async with aiosqlite.connect(self.path) as db:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
             cur = await db.execute(
-                '''INSERT INTO signals (post_id, username, symbol, side, score, reason, analysis_json, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                '''INSERT INTO signals (post_id, username, symbol, side, score, reason, analysis_json, evidence_json, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
                 (
                     signal.post_id,
                     signal.username,
@@ -170,14 +240,110 @@ class Store:
                     signal.score,
                     signal.reason,
                     json.dumps(signal.analysis.model_dump(mode='json')),
+                    json.dumps(signal.evidence.model_dump(mode='json')),
                     signal.created_at.isoformat(),
                 ),
             )
             await db.commit()
             return int(cur.lastrowid)
 
+    async def save_signal_decision(
+        self,
+        signal_id: int,
+        evidence: dict,
+        market_features: dict,
+        gate_results: dict,
+        decision_version: str = 'research-v1',
+    ) -> None:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
+            await db.execute(
+                '''INSERT INTO signal_decisions (
+                       signal_id, decision_version, evidence_json, market_features_json,
+                       gate_results_json, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(signal_id) DO UPDATE SET
+                       market_features_json = excluded.market_features_json,
+                       gate_results_json = excluded.gate_results_json,
+                       updated_at = excluded.updated_at''',
+                (
+                    signal_id, decision_version, json.dumps(evidence), json.dumps(market_features),
+                    json.dumps(gate_results), datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            await db.commit()
+
+    async def create_shadow_plan(self, signal_id: int, symbol: str, side: str, plan: dict) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        async with aiosqlite.connect(self.path, timeout=15) as db:
+            await db.execute('''INSERT OR IGNORE INTO shadow_plan_lifecycles (
+                signal_id, symbol, side, entry_price, targets_json, stop_loss,
+                weighted_target_rr, activated_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''', (
+                signal_id, symbol, side, float(plan['entry_price']), json.dumps(plan['targets']),
+                float(plan['stop_loss']), plan.get('weighted_target_rr'), now, now,
+            ))
+            await db.commit()
+
+    async def advance_shadow_plans(self, prices: dict[str, float]) -> None:
+        """Mark first/all TP or SL from fresh mark prices for frozen shadow plans."""
+        now = datetime.now(timezone.utc).isoformat()
+        async with aiosqlite.connect(self.path, timeout=15) as db:
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                "SELECT * FROM shadow_plan_lifecycles WHERE status = 'open'"
+            )).fetchall()
+            for row in rows:
+                price = prices.get(str(row['symbol']).upper())
+                if price is None or float(price) <= 0:
+                    continue
+                side = str(row['side']).upper()
+                targets = [float(value) for value in json.loads(row['targets_json'])]
+                hit = int(row['targets_hit'])
+                stop_hit = (side == 'LONG' and price <= row['stop_loss']) or (side == 'SHORT' and price >= row['stop_loss'])
+                if stop_hit:
+                    await db.execute("UPDATE shadow_plan_lifecycles SET status='sl_hit', stop_at=?, resolved_at=?, updated_at=? WHERE signal_id=?", (now, now, now, row['signal_id']))
+                    continue
+                while hit < len(targets) and ((side == 'LONG' and price >= targets[hit]) or (side == 'SHORT' and price <= targets[hit])):
+                    hit += 1
+                if hit == int(row['targets_hit']):
+                    continue
+                status = 'all_targets_hit' if hit == len(targets) else 'open'
+                await db.execute('''UPDATE shadow_plan_lifecycles SET targets_hit=?, first_tp_at=COALESCE(first_tp_at, ?),
+                    completed_tp_at=CASE WHEN ?='all_targets_hit' THEN ? ELSE completed_tp_at END,
+                    resolved_at=CASE WHEN ?='all_targets_hit' THEN ? ELSE resolved_at END, status=?, updated_at=? WHERE signal_id=?''',
+                    (hit, now, status, now, status, now, status, now, row['signal_id']))
+            await db.commit()
+
+    async def shadow_plan_analytics(self, window_hours: int) -> dict:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=window_hours)).isoformat()
+        async with aiosqlite.connect(self.path, timeout=15) as db:
+            db.row_factory = aiosqlite.Row
+            rows = [dict(row) for row in await (await db.execute(
+                'SELECT * FROM shadow_plan_lifecycles WHERE activated_at >= ? ORDER BY activated_at DESC', (cutoff,)
+            )).fetchall()]
+        resolved = [row for row in rows if row.get('resolved_at')]
+        tp1 = [row for row in rows if row.get('first_tp_at')]
+        full = [row for row in rows if row.get('status') == 'all_targets_hit']
+        stopped = [row for row in rows if row.get('status') == 'sl_hit']
+        def durations(items, field):
+            values=[]
+            for row in items:
+                try: values.append((datetime.fromisoformat(row[field])-datetime.fromisoformat(row['activated_at'])).total_seconds())
+                except (KeyError, TypeError, ValueError): pass
+            return round(sum(values)/len(values), 2) if values else None
+        return {
+            'activated': len(rows), 'open': sum(row.get('status') == 'open' for row in rows),
+            'resolved': len(resolved), 'tp1_hit': len(tp1), 'all_targets_hit': len(full), 'sl_hit': len(stopped),
+            'tp1_before_resolution_pct': round((len(tp1)/len(resolved))*100, 3) if resolved else None,
+            'all_targets_before_sl_pct': round((len(full)/len(resolved))*100, 3) if resolved else None,
+            'avg_seconds_to_tp1': durations(tp1, 'first_tp_at'),
+            'avg_seconds_to_all_targets': durations(full, 'completed_tp_at'),
+            'avg_seconds_to_sl': durations(stopped, 'stop_at'),
+            'avg_planned_weighted_rr': _avg([row.get('weighted_target_rr') for row in rows]),
+        }
+
     async def save_trade(self, trade: PaperTrade) -> None:
-        async with aiosqlite.connect(self.path) as db:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
             await db.execute(
                 'INSERT INTO trades VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
@@ -195,8 +361,33 @@ class Store:
             )
             await db.commit()
 
+    async def save_trade_and_account_state(self, trade: PaperTrade, state: dict) -> None:
+        """Persist a fill and its resulting account state in one transaction."""
+        now = datetime.now(timezone.utc).isoformat()
+        async with aiosqlite.connect(self.path, timeout=15) as db:
+            await db.execute('BEGIN IMMEDIATE')
+            try:
+                await db.execute(
+                    'INSERT INTO trades VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        trade.id, trade.signal_post_id, trade.symbol, trade.side,
+                        trade.quantity, trade.signal_price, trade.fill_price,
+                        trade.fee_usdt, trade.notional_usdt, trade.created_at.isoformat(),
+                    ),
+                )
+                await db.execute(
+                    '''INSERT INTO paper_account_state (id, state_json, updated_at)
+                       VALUES (1, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at''',
+                    (json.dumps(state), now),
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
     async def save_exit(self, exit_event: PaperExit) -> None:
-        async with aiosqlite.connect(self.path) as db:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
             await db.execute(
                 '''INSERT INTO paper_exit_events (
                        id, parent_trade_id, signal_post_id, username, symbol,
@@ -222,6 +413,105 @@ class Store:
             )
             await db.commit()
 
+    async def save_exits_and_account_state(self, exits: list[PaperExit], state: dict) -> None:
+        """Persist a batch of exits and the final account state atomically."""
+        if not exits:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        async with aiosqlite.connect(self.path, timeout=15) as db:
+            await db.execute('BEGIN IMMEDIATE')
+            try:
+                await db.executemany(
+                    '''INSERT INTO paper_exit_events (
+                       id, parent_trade_id, signal_post_id, username, symbol,
+                       position_side, quantity, trigger_type, trigger_index,
+                       trigger_price, fill_price, fee_usdt, realized_pnl_usdt, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                    [
+                        (
+                            event.id, event.parent_trade_id, event.signal_post_id, event.username,
+                            event.symbol, event.position_side, event.quantity, event.trigger_type,
+                            event.trigger_index, event.trigger_price, event.fill_price,
+                            event.fee_usdt, event.realized_pnl_usdt, event.created_at.isoformat(),
+                        )
+                        for event in exits
+                    ],
+                )
+                await db.execute(
+                    '''INSERT INTO paper_account_state (id, state_json, updated_at)
+                       VALUES (1, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at''',
+                    (json.dumps(state), now),
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def save_funding_and_account_state(self, events: list[PaperFunding], state: dict) -> None:
+        if not events:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        async with aiosqlite.connect(self.path, timeout=15) as db:
+            await db.execute('BEGIN IMMEDIATE')
+            try:
+                await db.executemany(
+                    '''INSERT OR IGNORE INTO paper_funding_events (
+                       id, parent_trade_id, symbol, position_side, funding_rate,
+                       mark_price, payment_usdt, funding_time, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                    [
+                        (event.id, event.parent_trade_id, event.symbol, event.position_side,
+                         event.funding_rate, event.mark_price, event.payment_usdt,
+                         event.funding_time.isoformat(), event.created_at.isoformat())
+                        for event in events
+                    ],
+                )
+                await db.execute(
+                    '''INSERT INTO paper_account_state (id, state_json, updated_at)
+                       VALUES (1, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at''',
+                    (json.dumps(state), now),
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def get_paper_account_state(self) -> dict | None:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
+            row = await (await db.execute(
+                'SELECT state_json FROM paper_account_state WHERE id = 1'
+            )).fetchone()
+        if not row:
+            return None
+        try:
+            value = json.loads(row[0])
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    async def daily_loss_limit_reached(
+        self,
+        current_equity: float,
+        starting_cash: float,
+        max_loss_pct: float,
+        now: datetime | None = None,
+    ) -> bool:
+        """Check drawdown from the first recorded equity of the current UTC day."""
+        if max_loss_pct <= 0:
+            return False
+        now = now or datetime.now(timezone.utc)
+        day_start = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        async with aiosqlite.connect(self.path, timeout=15) as db:
+            row = await (await db.execute(
+                '''SELECT equity_usdt FROM equity_snapshots
+                   WHERE timestamp >= ? ORDER BY timestamp ASC LIMIT 1''',
+                (day_start.isoformat(),),
+            )).fetchone()
+        baseline = float(row[0]) if row else float(starting_cash)
+        return baseline > 0 and float(current_equity) <= baseline * (1 - float(max_loss_pct))
+
     async def create_signal_outcome(
         self,
         signal_id: int,
@@ -240,7 +530,7 @@ class Store:
         source_to_detection_directional_return_pct: float | None = None,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        async with aiosqlite.connect(self.path) as db:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
             await db.execute(
                 '''INSERT OR REPLACE INTO signal_outcomes (
                        signal_id, post_id, username, symbol, direction, side, score,
@@ -289,7 +579,7 @@ class Store:
             raise ValueError(f'Unsupported outcome horizon: {horizon}')
         price_col, return_col, directional_col = columns
         now = datetime.now(timezone.utc).isoformat()
-        async with aiosqlite.connect(self.path) as db:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
             await db.execute(
                 f'''UPDATE signal_outcomes
                     SET {price_col} = ?, {return_col} = ?, {directional_col} = ?, updated_at = ?
@@ -298,13 +588,26 @@ class Store:
             )
             await db.commit()
 
+    async def pending_outcome_samples(self) -> list[dict]:
+        """Return market-backed outcomes with at least one missing horizon."""
+        async with aiosqlite.connect(self.path, timeout=15) as db:
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                '''SELECT signal_id, symbol, direction, baseline_price, baseline_at,
+                          price_30s, price_1m, price_5m, price_15m, price_30m
+                   FROM signal_outcomes
+                   WHERE market_supported = 1 AND baseline_price > 0 AND baseline_at IS NOT NULL
+                     AND (price_30s IS NULL OR price_1m IS NULL OR price_5m IS NULL OR price_15m IS NULL OR price_30m IS NULL)'''
+            )).fetchall()
+        return [dict(row) for row in rows]
+
     async def save_equity_snapshot(
         self,
         cash_usdt: float,
         equity_usdt: float,
         positions: dict[str, float],
     ) -> None:
-        async with aiosqlite.connect(self.path) as db:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
             await db.execute(
                 '''INSERT INTO equity_snapshots (timestamp, cash_usdt, equity_usdt, positions_json)
                    VALUES (?, ?, ?, ?)''',
@@ -318,7 +621,7 @@ class Store:
             await db.commit()
 
     async def get_runtime_settings(self) -> dict:
-        async with aiosqlite.connect(self.path) as db:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
             db.row_factory = aiosqlite.Row
             rows = await (await db.execute('SELECT key, value_json FROM runtime_settings')).fetchall()
         result = {}
@@ -333,7 +636,7 @@ class Store:
         if not values:
             return
         now = datetime.now(timezone.utc).isoformat()
-        async with aiosqlite.connect(self.path) as db:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
             for key, value in values.items():
                 await db.execute(
                     '''INSERT INTO runtime_settings (key, value_json, updated_at)
@@ -344,12 +647,12 @@ class Store:
             await db.commit()
 
     async def clear_runtime_settings(self) -> None:
-        async with aiosqlite.connect(self.path) as db:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
             await db.execute('DELETE FROM runtime_settings')
             await db.commit()
 
     async def recent_activity(self, limit: int = 50) -> dict:
-        async with aiosqlite.connect(self.path) as db:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
             db.row_factory = aiosqlite.Row
             posts = [dict(r) for r in await (await db.execute(
                 'SELECT * FROM posts ORDER BY detected_at DESC LIMIT ?', (limit,))).fetchall()]
@@ -377,7 +680,7 @@ class Store:
             params.append(source)
         where = ' AND '.join(clauses)
 
-        async with aiosqlite.connect(self.path) as db:
+        async with aiosqlite.connect(self.path, timeout=15) as db:
             db.row_factory = aiosqlite.Row
             rows = [dict(r) for r in await (await db.execute(
                 f'''SELECT
@@ -390,6 +693,7 @@ class Store:
                         s.reason,
                         s.analysis_json,
                         s.created_at AS signal_created_at,
+                        d.market_features_json AS decision_market_features_json,
                         p.text AS post_text,
                         p.url AS post_url,
                         p.created_at AS post_created_at_db,
@@ -419,10 +723,14 @@ class Store:
                         o.directional_return_5m,
                         o.price_15m,
                         o.return_15m,
-                        o.directional_return_15m
+                        o.directional_return_15m,
+                        o.price_30m,
+                        o.return_30m,
+                        o.directional_return_30m
                     FROM signals s
                     LEFT JOIN posts p ON p.id = s.post_id
                     LEFT JOIN signal_outcomes o ON o.signal_id = s.id
+                    LEFT JOIN signal_decisions d ON d.signal_id = s.id
                     WHERE {where}
                     ORDER BY s.created_at DESC''',
                 params,
@@ -455,6 +763,7 @@ class Store:
             '1m': 'directional_return_1m',
             '5m': 'directional_return_5m',
             '15m': 'directional_return_15m',
+            '30m': 'directional_return_30m',
         }
         horizons = {
             label: _return_stats([row.get(column) for row in rows])
@@ -535,6 +844,61 @@ class Store:
             if row.get('directional_return_5m') is not None
         ]
 
+        # This is an acceptance report for paper/shadow research, not a claim
+        # that the strategy is fit for live trading. Score is source quality, so
+        # it is deliberately not presented as a calibrated win probability.
+        completed_5m = [
+            row for row in rows
+            if row['side'] != 'NONE' and row.get('directional_return_5m') is not None
+        ]
+        completed_15m = [
+            row for row in rows
+            if row['side'] != 'NONE' and row.get('directional_return_15m') is not None
+        ]
+        completed_30m = [
+            row for row in rows
+            if row['side'] != 'NONE' and row.get('directional_return_30m') is not None
+        ]
+        returns_5m = [float(row['directional_return_5m']) for row in completed_5m]
+        returns_15m = [float(row['directional_return_15m']) for row in completed_15m]
+        returns_30m = [float(row['directional_return_30m']) for row in completed_30m]
+        win_rate_15m = (
+            (sum(value > 0 for value in returns_15m) / len(returns_15m)) * 100
+            if returns_15m else None
+        )
+        avg_return_15m = _avg(returns_15m)
+        win_rate_30m = (
+            (sum(value > 0 for value in returns_30m) / len(returns_30m)) * 100
+            if returns_30m else None
+        )
+        avg_return_5m = _avg(returns_5m)
+        avg_return_30m = _avg(returns_30m)
+        validation = {
+            'mode': 'research-only',
+            'completed_actionable_5m': len(completed_5m),
+            'completed_actionable_15m': len(completed_15m),
+            'completed_actionable_30m': len(completed_30m),
+            'win_rate_15m_pct': round(win_rate_15m, 3) if win_rate_15m is not None else None,
+            'win_rate_30m_pct': round(win_rate_30m, 3) if win_rate_30m is not None else None,
+            'avg_directional_return_5m_pct': avg_return_5m,
+            'avg_directional_return_15m_pct': avg_return_15m,
+            'avg_directional_return_30m_pct': avg_return_30m,
+            'minimum_sample_size': 200,
+            'minimum_win_rate_pct': 52.0,
+            'minimum_avg_return_pct': 0.10,
+            'sample_size_pass': len(completed_30m) >= 200,
+            'win_rate_pass': win_rate_30m is not None and win_rate_30m >= 52.0,
+            'five_minute_return_pass': avg_return_5m is not None and avg_return_5m >= 0.0,
+            'fifteen_minute_return_pass': avg_return_15m is not None and avg_return_15m >= 0.10,
+            'return_pass': avg_return_30m is not None and avg_return_30m >= 0.10,
+            'live_execution_supported': False,
+        }
+        validation['paper_acceptance_pass'] = bool(
+            validation['sample_size_pass'] and validation['win_rate_pass']
+            and validation['five_minute_return_pass'] and validation['fifteen_minute_return_pass']
+            and validation['return_pass']
+        )
+
         max_drawdown_pct = 0.0
         peak = None
         for item in equity_rows:
@@ -546,6 +910,7 @@ class Store:
         recent_outcomes = []
         for row in rows[:75]:
             analysis = _analysis_payload(row.get('analysis_json'))
+            decision_features = _analysis_payload(row.get('decision_market_features_json'))
             trade_plan = analysis.get('trade_plan') if isinstance(analysis.get('trade_plan'), dict) else {}
             direction = row.get('direction') or analysis.get('direction') or 'neutral'
             call_side = 'LONG' if direction == 'bullish' else 'SHORT' if direction == 'bearish' else 'NONE'
@@ -587,15 +952,25 @@ class Store:
                 'source_leverage_min': trade_plan.get('source_leverage_min'),
                 'source_leverage_max': trade_plan.get('source_leverage_max'),
                 'margin_mode': trade_plan.get('margin_mode') or 'unspecified',
+                # Immutable-at-decision research context. The dashboard's
+                # current viability may be refreshed later; do not confuse it
+                # with the indicator state that existed at the recorded decision.
+                'decision_indicators': decision_features.get('indicators'),
                 'return_30s': row.get('directional_return_30s'),
                 'return_1m': row.get('directional_return_1m'),
                 'return_5m': row.get('directional_return_5m'),
                 'return_15m': row.get('directional_return_15m'),
+                'return_30m': row.get('directional_return_30m'),
                 'created_at': row['signal_created_at'],
                 'post_text': row.get('post_text') or '',
                 'post_url': row.get('post_url'),
                 'trades': trade_count,
-                'execution_status': 'executed' if trade_count else 'eligible' if row['side'] != 'NONE' else 'research',
+                'execution_status': (
+                    'executed' if trade_count
+                    else 'unsupported_market' if not row.get('market_supported')
+                    else 'eligible' if row['side'] != 'NONE'
+                    else 'research'
+                ),
             })
 
         return {
@@ -627,6 +1002,7 @@ class Store:
             'score_bands': score_bands,
             'signal_volume': signal_volume,
             'score_vs_5m': score_vs_5m,
+            'validation': validation,
             'equity_curve': [
                 {
                     'time': row['timestamp'],
@@ -702,9 +1078,11 @@ def _group_stats(name: str, rows: list[dict], trade_keys: dict) -> dict:
     values_1m = [row.get('directional_return_1m') for row in rows]
     values_5m = [row.get('directional_return_5m') for row in rows]
     values_15m = [row.get('directional_return_15m') for row in rows]
+    values_30m = [row.get('directional_return_30m') for row in rows]
     stats_1m = _return_stats(values_1m)
     stats_5m = _return_stats(values_5m)
     stats_15m = _return_stats(values_15m)
+    stats_30m = _return_stats(values_30m)
     return {
         'name': name,
         'signals': len(rows),
@@ -714,9 +1092,11 @@ def _group_stats(name: str, rows: list[dict], trade_keys: dict) -> dict:
         'avg_1m_pct': stats_1m['avg_pct'],
         'avg_5m_pct': stats_5m['avg_pct'],
         'avg_15m_pct': stats_15m['avg_pct'],
+        'avg_30m_pct': stats_30m['avg_pct'],
         'win_1m_pct': stats_1m['win_rate_pct'],
         'win_5m_pct': stats_5m['win_rate_pct'],
         'win_15m_pct': stats_15m['win_rate_pct'],
+        'win_30m_pct': stats_30m['win_rate_pct'],
         'samples_5m': stats_5m['count'],
     }
 

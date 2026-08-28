@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
-from app.ai import ground_analysis_assets, ground_trade_plan, normalize_score_dimensions
-from app.models import AIAnalysis, SocialPost, TradePlanExtraction
+from app.ai import build_signal_evidence, ground_analysis_assets, ground_trade_plan, normalize_score_dimensions
+from app.models import AIAnalysis, Signal, SocialPost, TradePlanExtraction
 
 
 def _post(text: str) -> SocialPost:
@@ -238,6 +238,47 @@ def test_trade_plan_drops_hallucinated_price_not_present_in_post():
     assert grounded.trade_plan.entry_high is None
     assert grounded.trade_plan.targets == []
     assert grounded.trade_plan.stop_loss is None
+
+
+def test_trade_plan_drops_numbers_that_are_not_labeled_as_targets_or_stop():
+    post = _post('LONG BTC: 60400\nPrevious resistance: 65000\nInvalid below 58000')
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['BTC'],
+        direction='bullish',
+        trade_plan=TradePlanExtraction(
+            entry_low=60400,
+            entry_high=60400,
+            entry_kind='side_price_shorthand',
+            targets=[65000],
+            stop_loss=58000,
+        ),
+    )
+
+    grounded = ground_trade_plan(ground_analysis_assets(analysis, post), post)
+
+    assert grounded.trade_plan.entry_low == 60400
+    assert grounded.trade_plan.targets == []
+    assert grounded.trade_plan.stop_loss is None
+
+
+def test_signal_evidence_keeps_literal_asset_direction_and_plan_provenance():
+    post = _post('LONG BTC\nEntry: 60000\nTP: 62000\nSL: 59000')
+    signal = Signal(
+        post_id=post.id,
+        username=post.username,
+        symbol='BTCUSDT',
+        side='LONG',
+        score=90,
+        reason='trade_signal: bullish',
+        analysis=AIAnalysis(relevant=True, assets=['BTC'], direction='bullish'),
+    )
+
+    evidence = build_signal_evidence(post, signal)
+
+    assert evidence.asset[0].text == 'BTC'
+    assert evidence.direction[0].text == 'LONG'
+    assert 'Entry: 60000' in evidence.plan[0].text
 
 
 def test_trade_plan_keeps_source_leverage_only_when_literal():

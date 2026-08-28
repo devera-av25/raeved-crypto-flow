@@ -1,9 +1,10 @@
 import re
 import uuid
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 
 from .execution_plan import PaperExecutionPlan
-from .models import AIAnalysis, PaperExit, PaperTrade, Signal
+from .models import AIAnalysis, PaperExit, PaperFunding, PaperTrade, Signal
 
 
 @dataclass
@@ -27,6 +28,8 @@ class PaperPortfolio:
     # Independent signal trades grouped only for lookup by symbol.
     open_lots: dict[str, list[dict]] = field(default_factory=dict)
     realized_pnl_usdt: float = 0.0
+    funding_pnl_usdt: float = 0.0
+    applied_funding: set[str] = field(default_factory=set)
 
     def _iter_open_lots(self):
         for symbol, lots in self.open_lots.items():
@@ -55,8 +58,10 @@ class PaperPortfolio:
         """Gross isolated-trade margin; opposite sides do not net margin away."""
         leverage = max(float(self.leverage), 1.0)
         total = 0.0
-        for symbol, _lot, quantity in self._iter_open_lots():
-            price = max(0.0, float(prices.get(symbol, 0.0) or 0.0))
+        for symbol, lot, quantity in self._iter_open_lots():
+            # A missing quote must never make a live position disappear from risk
+            # calculations. Fall back to its fill price until a fresh mark arrives.
+            price = max(0.0, float(prices.get(symbol, 0.0) or lot.get('fill_price') or 0.0))
             total += quantity * price / leverage
         return total
 
@@ -84,6 +89,38 @@ class PaperPortfolio:
             max(0.0, float(lot.get('quantity') or 0.0)) * price
             for lot in self.open_lots.get(symbol, [])
         )
+
+    def state_dump(self) -> dict:
+        """Return the complete, JSON-serializable paper-account state."""
+        return {
+            'cash_usdt': self.cash_usdt,
+            'leverage': self.leverage,
+            'positions': self.positions,
+            'avg_costs': self.avg_costs,
+            'open_lots': self.open_lots,
+            'realized_pnl_usdt': self.realized_pnl_usdt,
+            'funding_pnl_usdt': self.funding_pnl_usdt,
+            'applied_funding': sorted(self.applied_funding),
+        }
+
+    @classmethod
+    def from_state(cls, state: dict) -> 'PaperPortfolio':
+        """Restore a persisted account snapshot, rejecting malformed values."""
+        if not isinstance(state, dict):
+            raise ValueError('Invalid paper account state')
+        portfolio = cls(
+            cash_usdt=float(state['cash_usdt']),
+            leverage=max(1.0, float(state.get('leverage', 1.0))),
+            positions=dict(state.get('positions') or {}),
+            avg_costs=dict(state.get('avg_costs') or {}),
+            open_lots=dict(state.get('open_lots') or {}),
+            realized_pnl_usdt=float(state.get('realized_pnl_usdt', 0.0)),
+            funding_pnl_usdt=float(state.get('funding_pnl_usdt', 0.0)),
+            applied_funding=set(state.get('applied_funding') or []),
+        )
+        for symbol in list(portfolio.open_lots):
+            portfolio.rebuild_symbol_from_lots(symbol)
+        return portfolio
 
     def add_open_lot(
         self,
@@ -209,12 +246,14 @@ class FuturesPaperExecutor:
         fee_rate: float = 0.001,
         slippage_rate: float = 0.0005,
         leverage: float = 1.0,
+        maintenance_margin_rate: float = 0.005,
     ):
         self.portfolio = PaperPortfolio(cash_usdt=starting_cash, leverage=max(1.0, float(leverage)))
         self.max_position_pct = max_position_pct
         self.max_asset_exposure_pct = max_asset_exposure_pct
         self.fee_rate = fee_rate
         self.slippage_rate = slippage_rate
+        self.maintenance_margin_rate = max(0.0, min(float(maintenance_margin_rate), 0.25))
 
     @property
     def leverage(self) -> float:
@@ -228,6 +267,31 @@ class FuturesPaperExecutor:
         side = str(side or '').upper()
         slip = self.slippage_rate if side == 'LONG' else -self.slippage_rate
         return float(market_price) * (1 + slip)
+
+    def state_dump(self) -> dict:
+        return self.portfolio.state_dump()
+
+    def restore_state(self, state: dict) -> None:
+        self.portfolio = PaperPortfolio.from_state(state)
+
+    def liquidation_price(self, side: str, fill_price: float) -> float | None:
+        """Conservative isolated-margin liquidation approximation for research.
+
+        The exchange's bracketed maintenance margin and liquidation fees are not
+        public constants, so this deliberately uses one configurable maintenance
+        rate and must not be represented as a Binance liquidation price.
+        """
+        fill = float(fill_price)
+        leverage = max(self.leverage, 1.0)
+        buffer = (1.0 / leverage) - self.maintenance_margin_rate
+        if fill <= 0 or buffer <= 0:
+            return None
+        side = str(side).upper()
+        if side == 'LONG':
+            return fill * max(0.0, 1.0 - buffer)
+        if side == 'SHORT':
+            return fill * (1.0 + buffer)
+        return None
 
     def simulate(
         self,
@@ -276,6 +340,10 @@ class FuturesPaperExecutor:
         trade_id = str(uuid.uuid4())
 
         self.portfolio.add_open_lot(signal, trade_id, quantity, fill_price, execution_plan)
+        self.portfolio.open_lots[signal.symbol][-1]['liquidation_price'] = self.liquidation_price(
+            signal.side, fill_price
+        )
+        self.portfolio.open_lots[signal.symbol][-1]['opened_at'] = datetime.now(timezone.utc).isoformat()
         self.portfolio.cash_usdt -= fee
 
         return PaperTrade(
@@ -290,8 +358,53 @@ class FuturesPaperExecutor:
             notional_usdt=notional,
         )
 
+    def apply_funding(
+        self,
+        symbol: str,
+        funding_rate: float,
+        funding_time: datetime,
+        mark_price: float,
+    ) -> list[PaperFunding]:
+        """Apply one published funding settlement exactly once per open lot."""
+        if mark_price <= 0:
+            return []
+        key_time = funding_time.astimezone(timezone.utc).isoformat()
+        events: list[PaperFunding] = []
+        for lot in self.portfolio.open_lots.get(symbol, []):
+            event_key = f"{lot.get('trade_id')}:{key_time}"
+            if event_key in self.portfolio.applied_funding:
+                continue
+            opened_at = lot.get('opened_at')
+            if opened_at:
+                try:
+                    opened = datetime.fromisoformat(str(opened_at).replace('Z', '+00:00'))
+                    if opened.tzinfo is None:
+                        opened = opened.replace(tzinfo=timezone.utc)
+                    if opened.astimezone(timezone.utc) > funding_time.astimezone(timezone.utc):
+                        continue
+                except ValueError:
+                    continue
+            quantity = max(0.0, float(lot.get('quantity') or 0.0))
+            side = str(lot.get('side') or '').upper()
+            if quantity <= 0 or side not in {'LONG', 'SHORT'}:
+                continue
+            # Positive funding: longs pay and shorts receive; the inverse holds
+            # for negative funding.
+            payment = quantity * float(mark_price) * float(funding_rate)
+            if side == 'SHORT':
+                payment *= -1
+            self.portfolio.cash_usdt -= payment
+            self.portfolio.funding_pnl_usdt -= payment
+            self.portfolio.applied_funding.add(event_key)
+            events.append(PaperFunding(
+                id=str(uuid.uuid4()), parent_trade_id=str(lot.get('trade_id') or ''),
+                symbol=symbol, position_side=side, funding_rate=float(funding_rate),
+                mark_price=float(mark_price), payment_usdt=payment, funding_time=funding_time,
+            ))
+        return events
+
     def _exit_fill(self, position_side: str, trigger_type: str, trigger_price: float, current_price: float) -> float:
-        if trigger_type == 'SL':
+        if trigger_type in {'SL', 'LIQ'}:
             # A stop can gap through its trigger. Use the worse of trigger/current
             # before applying exit slippage rather than assuming a perfect stop.
             base = min(trigger_price, current_price) if position_side == 'LONG' else max(trigger_price, current_price)
@@ -330,10 +443,15 @@ class FuturesPaperExecutor:
                 side = str(lot.get('side') or '').upper()
                 direction = 1.0 if side == 'LONG' else -1.0
                 stop = float(plan.get('stop_loss') or 0.0)
+                liquidation = float(lot.get('liquidation_price') or 0.0)
                 targets = [float(value) for value in (plan.get('targets') or []) if float(value) > 0]
                 hit_count = max(0, int(lot.get('targets_hit') or 0))
                 original_qty = max(remaining, float(lot.get('original_quantity') or remaining))
                 stop_hit = stop > 0 and ((side == 'LONG' and current <= stop) or (side == 'SHORT' and current >= stop))
+                liquidation_hit = liquidation > 0 and (
+                    (side == 'LONG' and current <= liquidation)
+                    or (side == 'SHORT' and current >= liquidation)
+                )
 
                 def emit(qty: float, trigger_type: str, trigger_price: float, trigger_index: int | None) -> None:
                     nonlocal remaining
@@ -362,7 +480,9 @@ class FuturesPaperExecutor:
                         realized_pnl_usdt=realized,
                     ))
 
-                if stop_hit:
+                if liquidation_hit:
+                    emit(remaining, 'LIQ', liquidation, None)
+                elif stop_hit:
                     emit(remaining, 'SL', stop, None)
                 else:
                     target_count = len(targets)

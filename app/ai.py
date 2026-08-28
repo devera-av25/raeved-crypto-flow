@@ -3,7 +3,7 @@ import re
 
 import httpx
 
-from .models import AIAnalysis, SocialPost, TradePlanExtraction
+from .models import AIAnalysis, EvidenceSnippet, ImageEvidence, Signal, SignalEvidence, SocialPost, TradePlanExtraction
 
 
 # Only these semantic classes are allowed to become rows in signal analytics.
@@ -123,6 +123,8 @@ ENTRY_WORDS = re.compile(r'\b(?:entry|buy\s*zone|sell\s*zone|long\s*zone|short\s
 IMMEDIATE_ENTRY_WORDS = re.compile(r'\b(?:now|right\s+now|at\s+market|market\s+now)\b', re.IGNORECASE)
 EXCLUDE_SHORTHAND_WORDS = re.compile(r'\b(?:target|targets|tp\d*|take[-\s]?profit|stop|stoploss|stop[-\s]?loss|sl|leverage)\b', re.IGNORECASE)
 SECTION_STOP_WORDS = re.compile(r'\b(?:target|targets|tp\d*|take[-\s]?profit|stop|stoploss|stop[-\s]?loss|sl|leverage|margin)\b', re.IGNORECASE)
+TARGET_WORDS = re.compile(r'\b(?:target|targets|tp\d*|take[-\s]?profit)\b', re.IGNORECASE)
+STOP_LOSS_WORDS = re.compile(r'\b(?:stop|stoploss|stop[-\s]?loss|sl)\b', re.IGNORECASE)
 
 
 def _normalize_asset_label(value: str) -> str:
@@ -282,6 +284,26 @@ def _market_now_semantically_supported(text: str, asset: str) -> bool:
     return False
 
 
+def _labeled_values_supported(text: str, values: list[float], label: re.Pattern) -> bool:
+    """Require each retained target/stop value to appear in its labeled section."""
+    if not values:
+        return False
+    found: set[int] = set()
+    active = False
+    for line in str(text or '').splitlines():
+        if label.search(line):
+            active = True
+        elif active and SECTION_STOP_WORDS.search(line):
+            active = False
+        if not active:
+            continue
+        line_numbers = _all_numbers(line)
+        for index, value in enumerate(values):
+            if _number_present(value, line_numbers):
+                found.add(index)
+    return len(found) == len(values)
+
+
 def ground_analysis_assets(analysis: AIAnalysis, post: SocialPost) -> AIAnalysis:
     grounded: list[str] = []
     seen: set[str] = set()
@@ -371,12 +393,14 @@ def ground_trade_plan(analysis: AIAnalysis, post: SocialPost) -> AIAnalysis:
             low, high = min(float(low), float(high)), max(float(low), float(high))
             entry_kind = plan.entry_kind if plan.entry_kind != 'none' else 'explicit_entry'
 
-    targets: list[float] = []
+    raw_targets = []
     for value in plan.targets:
-        if value > 0 and _number_present(value, numbers) and value not in targets:
-            targets.append(float(value))
+        if value > 0 and _number_present(value, numbers) and value not in raw_targets:
+            raw_targets.append(float(value))
+    targets = raw_targets if _labeled_values_supported(post.text, raw_targets, TARGET_WORDS) else []
 
-    stop_loss = float(plan.stop_loss) if _number_present(plan.stop_loss, numbers) else None
+    raw_stop = float(plan.stop_loss) if _number_present(plan.stop_loss, numbers) else None
+    stop_loss = raw_stop if _labeled_values_supported(post.text, [raw_stop] if raw_stop else [], STOP_LOSS_WORDS) else None
 
     leverage_values = []
     for raw in LEVERAGE_PATTERN.findall(post.text):
@@ -460,6 +484,29 @@ def should_cancel_prior_signal(analysis: AIAnalysis) -> bool:
     return bool(analysis.assets and analysis.event_type in TERMINAL_SIGNAL_EVENT_TYPES)
 
 
+def build_signal_evidence(post: SocialPost, signal: Signal, image: list[ImageEvidence] | None = None) -> SignalEvidence:
+    """Attach literal provenance without treating an LLM explanation as proof."""
+    text = post.text or ''
+
+    def snippets(claim: str, pattern: re.Pattern, limit: int = 3) -> list[EvidenceSnippet]:
+        return [
+            EvidenceSnippet(claim=claim, text=match.group(0), start=match.start(), end=match.end())
+            for match in list(pattern.finditer(text))[:limit]
+        ]
+
+    asset = _normalize_asset_label(signal.symbol)
+    asset_pattern = _asset_pattern(asset)
+    direction_word = 'long|buy' if signal.side == 'LONG' else 'short|sell' if signal.side == 'SHORT' else ''
+    direction_pattern = re.compile(rf'\b(?:{direction_word})\b', re.IGNORECASE) if direction_word else re.compile(r'(?!x)x')
+    plan_pattern = re.compile(r'\b(?:entry|target|targets|tp\d*|take[-\s]?profit|stop(?:[-\s]?loss)?|sl)\b[^\n]{0,80}', re.IGNORECASE)
+    return SignalEvidence(
+        asset=snippets('asset', asset_pattern),
+        direction=snippets('direction', direction_pattern),
+        plan=snippets('trade_plan', plan_pattern),
+        image=list(image or []),
+    )
+
+
 class DeepSeekAnalyzer:
     def __init__(self, api_key: str, base_url: str, model: str):
         self.api_key = api_key
@@ -467,7 +514,7 @@ class DeepSeekAnalyzer:
         self.model = model
         self.client = httpx.AsyncClient(timeout=8.0)
 
-    async def analyze(self, post: SocialPost) -> AIAnalysis:
+    async def analyze(self, post: SocialPost, image_evidence: str = '') -> AIAnalysis:
         if not self.api_key:
             return AIAnalysis(relevant=False, confidence=0, risk=1, requires_verification=True)
 
@@ -475,7 +522,7 @@ class DeepSeekAnalyzer:
             'model': self.model,
             'messages': [
                 {'role': 'system', 'content': SYSTEM_PROMPT},
-                {'role': 'user', 'content': f'Interpret this futures-oriented post as structured JSON:\nAuthor: @{post.username}\nPost: {post.text}'},
+                {'role': 'user', 'content': f'Interpret this futures-oriented post as structured JSON:\nAuthor: @{post.username}\nPost: {post.text}\n{image_evidence}'},
             ],
             'thinking': {'type': 'disabled'},
             'response_format': {'type': 'json_object'},
@@ -491,8 +538,9 @@ class DeepSeekAnalyzer:
         content = response.json()['choices'][0]['message']['content']
         analysis = AIAnalysis.model_validate(json.loads(content))
         analysis = normalize_score_dimensions(analysis)
-        analysis = ground_analysis_assets(analysis, post)
-        analysis = ground_trade_plan(analysis, post)
+        grounded_post = post.model_copy(update={'text': f'{post.text}\n{image_evidence}' if image_evidence else post.text})
+        analysis = ground_analysis_assets(analysis, grounded_post)
+        analysis = ground_trade_plan(analysis, grounded_post)
         return infer_direction_from_trade_plan(analysis)
 
     async def close(self) -> None:

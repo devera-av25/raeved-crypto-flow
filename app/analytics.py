@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .models import MarketSnapshot, Signal, SocialPost
 from .store import Store
@@ -10,6 +10,7 @@ OUTCOME_WINDOWS = (
     (60, '1m'),
     (300, '5m'),
     (900, '15m'),
+    (1800, '30m'),
 )
 
 
@@ -20,7 +21,7 @@ class OutcomeTracker:
     - source-time price: historical Binance USD-M futures price nearest the
       original Threads timestamp; useful for judging the original caller;
     - detection baseline: live mark price available when Raeved processed the
-      signal; this remains the baseline for 30s/1m/5m/15m reaction analytics and
+      signal; this remains the baseline for 30s/1m/5m/15m/30m reaction analytics and
       is the realistic price context for Raeved execution.
 
     Each scheduled horizon requests a fresh public USD-M mark price. This is
@@ -93,28 +94,46 @@ class OutcomeTracker:
             return
 
         task = asyncio.create_task(
-            self._sample_windows(signal_id, signal, snapshot.price),
+            self._sample_windows(signal_id, signal.symbol, signal.analysis.direction, snapshot.price, baseline_at),
             name=f'outcome-{signal_id}-{signal.symbol.lower()}',
         )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _sample_windows(self, signal_id: int, signal: Signal, baseline_price: float) -> None:
-        loop = asyncio.get_running_loop()
-        started = loop.time()
-        direction = signal.analysis.direction
+    async def _sample_windows(
+        self,
+        signal_id: int,
+        symbol: str,
+        direction: str,
+        baseline_price: float,
+        baseline_at: datetime,
+        pending_labels: set[str] | None = None,
+        recovering: bool = False,
+    ) -> None:
         multiplier = 1.0 if direction == 'bullish' else -1.0 if direction == 'bearish' else 0.0
 
         for seconds, label in OUTCOME_WINDOWS:
-            delay = max(0.0, seconds - (loop.time() - started))
+            if pending_labels is not None and label not in pending_labels:
+                continue
+            target_at = baseline_at + timedelta(seconds=seconds)
+            delay = max(0.0, (target_at - datetime.now(timezone.utc)).total_seconds())
             try:
                 await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 raise
 
-            # Explicit REST refresh guarantees a new public mark-price sample
-            # even if the background WebSocket is disconnected or stale.
-            snapshot = await self.market.refresh_price(signal.symbol)
+            snapshot = None
+            # After a restart, use a source-time historical reference for elapsed
+            # horizons instead of incorrectly recording the current price as 15m.
+            if recovering and target_at <= datetime.now(timezone.utc):
+                historical_price = getattr(self.market, 'historical_price', None)
+                if historical_price is not None:
+                    try:
+                        snapshot, _ = await historical_price(symbol, target_at)
+                    except Exception:
+                        snapshot = None
+            if snapshot is None:
+                snapshot = await self.market.refresh_price(symbol)
             if snapshot is None or baseline_price <= 0:
                 continue
 
@@ -128,9 +147,52 @@ class OutcomeTracker:
                 directional_return_pct=round(directional_return, 6),
             )
 
+    async def resume_pending(self) -> int:
+        """Resume unfinished outcome horizons after an application restart."""
+        pending = await self.store.pending_outcome_samples()
+        resumed = 0
+        for row in pending:
+            baseline_at = _utc_datetime(row.get('baseline_at'))
+            baseline_price = row.get('baseline_price')
+            if baseline_at is None or baseline_price is None:
+                continue
+            # Database columns use price_30s, price_1m, etc.; retain the mapping
+            # explicitly so changes to display labels cannot silently break recovery.
+            labels = {
+                label for label, column in {'30s': 'price_30s', '1m': 'price_1m', '5m': 'price_5m', '15m': 'price_15m'}.items()
+                if row.get(column) is None
+            }
+            task = asyncio.create_task(
+                self._sample_windows(
+                    int(row['signal_id']), str(row['symbol']), str(row['direction']),
+                    float(baseline_price), baseline_at, labels, recovering=True,
+                ),
+                name=f"outcome-resume-{row['signal_id']}-{str(row['symbol']).lower()}",
+            )
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+            resumed += 1
+        return resumed
+
     async def close(self) -> None:
-        for task in list(self._tasks):
+        # Let work that is already due finish first. This makes zero-delay test
+        # windows deterministic and preserves samples that completed just as the
+        # application began shutdown, without waiting for future 30s/15m windows.
+        pending = set(self._tasks)
+        if pending:
+            _done, pending = await asyncio.wait(pending, timeout=1.0)
+        for task in pending:
             task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         self._tasks.clear()
+
+
+def _utc_datetime(value) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)

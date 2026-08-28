@@ -1,9 +1,11 @@
+import asyncio
 from datetime import datetime, timezone
 
 import httpx
 import pytest
 
 from app.social import ThreadsCliProvider, ThreadsOfficialProvider
+from app.models import SocialPost
 
 
 @pytest.mark.asyncio
@@ -93,6 +95,43 @@ async def test_threads_provider_without_token_returns_no_posts():
         assert await provider.fetch_recent('example') == []
     finally:
         await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_threads_poll_once_bounds_fetches_and_processes_globally_oldest_first(monkeypatch):
+    provider = ThreadsOfficialProvider('token', ['alpha', 'beta', 'gamma'], poll_concurrency=2)
+    active_fetches = 0
+    peak_fetches = 0
+
+    async def fetch_recent(username: str) -> list[SocialPost]:
+        nonlocal active_fetches, peak_fetches
+        active_fetches += 1
+        peak_fetches = max(peak_fetches, active_fetches)
+        await asyncio.sleep(0.01)
+        active_fetches -= 1
+        minute = {'alpha': 3, 'beta': 1, 'gamma': 2}[username]
+        return [
+            SocialPost(
+                id=username,
+                username=username,
+                text='',
+                created_at=datetime(2026, 8, 26, 10, minute, tzinfo=timezone.utc),
+            )
+        ]
+
+    monkeypatch.setattr(provider, 'fetch_recent', fetch_recent)
+    processed: list[str] = []
+    try:
+        await provider.poll_once(lambda post: _append_post_id(processed, post))
+    finally:
+        await provider.close()
+
+    assert peak_fetches == 2
+    assert processed == ['beta', 'gamma', 'alpha']
+
+
+async def _append_post_id(processed: list[str], post: SocialPost) -> None:
+    processed.append(post.id)
 
 
 def test_threads_cli_filters_stale_pinned_posts_and_sorts_newest_first():

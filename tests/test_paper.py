@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from app.models import AIAnalysis
 from app.paper import FuturesPaperExecutor, SignalEngine
 
@@ -153,3 +155,33 @@ def test_futures_fee_slippage_and_leverage_are_configurable():
     assert 5.99 <= trade.fee_usdt <= 6.01
     assert paper.portfolio.leverage == 3
     assert 999 <= paper.portfolio.used_margin({'BTCUSDT': 100}) <= 1001
+
+
+def test_missing_quote_keeps_open_lot_margin_reserved():
+    engine = SignalEngine(min_score=0)
+    analysis = AIAnalysis(relevant=True, assets=['BTC'], direction='bullish', confidence=1, impact=1, urgency=1, risk=0)
+    signal = engine.build('p-stale', 'source', analysis)[0]
+    paper = FuturesPaperExecutor(starting_cash=10000, max_position_pct=.10, max_asset_exposure_pct=.50, fee_rate=0, slippage_rate=0)
+
+    trade = paper.simulate(signal, market_price=100, all_prices={'BTCUSDT': 100})
+
+    assert trade is not None
+    assert paper.portfolio.used_margin({}) == 1000
+    assert paper.portfolio.available_margin({}) == 9000
+
+
+def test_positive_funding_charges_long_once_and_credits_short():
+    engine = SignalEngine(min_score=0)
+    long = engine.build('fund-long', 'source', AIAnalysis(relevant=True, assets=['BTC'], direction='bullish', confidence=1, impact=1, urgency=1, risk=0))[0]
+    short = engine.build('fund-short', 'source', AIAnalysis(relevant=True, assets=['BTC'], direction='bearish', confidence=1, impact=1, urgency=1, risk=0))[0]
+    paper = FuturesPaperExecutor(10_000, .10, .50, fee_rate=0, slippage_rate=0)
+    assert paper.simulate(long, 100, {'BTCUSDT': 100}) is not None
+    assert paper.simulate(short, 100, {'BTCUSDT': 100}) is not None
+    for lot in paper.portfolio.open_lots['BTCUSDT']:
+        lot['opened_at'] = '2020-01-01T00:00:00+00:00'
+
+    events = paper.apply_funding('BTCUSDT', .001, datetime.now(timezone.utc), 100)
+
+    assert len(events) == 2
+    assert sorted(event.payment_usdt for event in events) == [-1.0, 1.0]
+    assert paper.apply_funding('BTCUSDT', .001, events[0].funding_time, 100) == []
