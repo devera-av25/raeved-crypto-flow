@@ -40,21 +40,32 @@ class FreqtradeObservationService:
         await self.client.close()
 
     async def refresh_status(self) -> None:
+        """Refresh descriptive bot state without preventing opportunity polling."""
         if not self.configured:
             return
-        self.last_health = await self.client.health()
-        self.last_config = await self.client.show_config()
+        errors: list[str] = []
+        try:
+            self.last_health = await self.client.health()
+        except FreqtradeClientError as exc:
+            errors.append(str(exc))
+        try:
+            self.last_config = await self.client.show_config()
+        except FreqtradeClientError as exc:
+            errors.append(str(exc))
+        if errors:
+            self.last_error = '; '.join(errors)
 
     async def _resolve_pair(self, symbol: str) -> str | None:
         wanted = str(symbol or '').upper()
-        for pair in await self.client.whitelist():
+        pairs = await self.client.whitelist()
+        for pair in pairs:
             try:
                 if to_raeved_symbol(pair) == wanted:
                     return pair
             except ValueError:
                 continue
         candidate = to_freqtrade_pair(wanted)
-        return candidate if candidate in await self.client.whitelist() else None
+        return candidate if candidate in pairs else None
 
     async def assess_raeved_plan(
         self,
@@ -182,7 +193,13 @@ class FreqtradeObservationService:
         allowed = {
             'version', 'api_version', 'dry_run', 'trading_mode', 'margin_mode',
             'short_allowed', 'stake_currency', 'max_open_trades', 'timeframe',
-            'exchange', 'strategy', 'state', 'runmode', 'position_adjustment_enable',
+            'strategy', 'state', 'runmode', 'position_adjustment_enable',
             'force_entry_enable',
         }
-        return {key: value for key, value in self.last_config.items() if key in allowed}
+        payload = {key: value for key, value in self.last_config.items() if key in allowed}
+        exchange = self.last_config.get('exchange')
+        if isinstance(exchange, str):
+            payload['exchange'] = exchange
+        elif isinstance(exchange, dict) and exchange.get('name'):
+            payload['exchange'] = {'name': exchange['name']}
+        return payload
