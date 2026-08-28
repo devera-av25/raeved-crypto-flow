@@ -8,6 +8,9 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     environment:
+      # Native config binds to loopback. Docker needs the service to listen on
+      # the container interface, while the host port remains localhost-only.
+      FREQTRADE__API_SERVER__LISTEN_IP_ADDRESS: "0.0.0.0"
       FREQTRADE__API_SERVER__USERNAME: ${FREQTRADE_USERNAME:?Set FREQTRADE_USERNAME in freqtrade_companion/.env}
       FREQTRADE__API_SERVER__PASSWORD: ${FREQTRADE_PASSWORD:?Set FREQTRADE_PASSWORD in freqtrade_companion/.env}
       FREQTRADE__API_SERVER__JWT_SECRET_KEY: ${FREQTRADE_JWT_SECRET_KEY:?Set FREQTRADE_JWT_SECRET_KEY in freqtrade_companion/.env}
