@@ -9,6 +9,26 @@ class FreqtradeClientError(RuntimeError):
     pass
 
 
+def _response_detail(response: httpx.Response | None) -> str:
+    if response is None:
+        return ''
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        for key in ('detail', 'error', 'status', 'message', 'result'):
+            value = payload.get(key)
+            if value not in (None, ''):
+                return str(value)
+        if payload:
+            return str(payload)
+    elif payload not in (None, ''):
+        return str(payload)
+    text = str(response.text or '').strip()
+    return text[:1000]
+
+
 class FreqtradeClient:
     """Authenticated Freqtrade REST client.
 
@@ -52,6 +72,12 @@ class FreqtradeClient:
             response = await self.client.get(path, params=params)
             response.raise_for_status()
             return response.json()
+        except httpx.HTTPStatusError as exc:
+            detail = _response_detail(exc.response)
+            suffix = f' - {detail}' if detail else ''
+            raise FreqtradeClientError(
+                f'Freqtrade GET {path} failed: HTTP {exc.response.status_code}{suffix}'
+            ) from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise FreqtradeClientError(f'Freqtrade GET {path} failed: {exc}') from exc
 
@@ -62,6 +88,12 @@ class FreqtradeClient:
             response = await self.client.post(path, json=payload)
             response.raise_for_status()
             return response.json()
+        except httpx.HTTPStatusError as exc:
+            detail = _response_detail(exc.response)
+            suffix = f' - {detail}' if detail else ''
+            raise FreqtradeClientError(
+                f'Freqtrade POST {path} failed: HTTP {exc.response.status_code}{suffix}'
+            ) from exc
         except (httpx.HTTPError, ValueError) as exc:
             # A transport failure after a POST may be ambiguous. Callers must
             # reconcile /status before deciding whether a retry is safe.
