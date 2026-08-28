@@ -12,6 +12,21 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _parse_datetime(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 class FreqtradePairFrame(BaseModel):
     pair: str
     timeframe: str
@@ -32,30 +47,58 @@ class FreqtradePairFrame(BaseModel):
                 elif isinstance(item, list) and columns:
                     rows.append({column: item[index] if index < len(item) else None for index, column in enumerate(columns)})
 
-        last_analyzed = payload.get('last_analyzed')
-        parsed_last: datetime | None = None
-        if isinstance(last_analyzed, datetime):
-            parsed_last = last_analyzed
-        elif isinstance(last_analyzed, str) and last_analyzed:
-            try:
-                parsed_last = datetime.fromisoformat(last_analyzed.replace('Z', '+00:00'))
-            except ValueError:
-                parsed_last = None
-        if parsed_last is not None and parsed_last.tzinfo is None:
-            parsed_last = parsed_last.replace(tzinfo=timezone.utc)
-
         return cls(
             pair=str(payload.get('pair') or ''),
             timeframe=str(payload.get('timeframe') or ''),
             strategy=str(payload.get('strategy') or '') or None,
             columns=columns,
             rows=rows,
-            last_analyzed=parsed_last,
+            last_analyzed=_parse_datetime(payload.get('last_analyzed')),
         )
 
     @property
     def latest(self) -> dict[str, Any] | None:
         return self.rows[-1] if self.rows else None
+
+
+class FreqtradeOpenTrade(BaseModel):
+    """Minimal read-only projection of one trade returned by Freqtrade /status."""
+
+    trade_id: str
+    pair: str
+    side: TechnicalSide = 'NONE'
+    is_open: bool = True
+    open_rate: float | None = None
+    amount: float | None = None
+    leverage: float | None = None
+    open_date: datetime | None = None
+
+    @classmethod
+    def from_api(cls, payload: dict[str, Any]) -> 'FreqtradeOpenTrade':
+        raw_direction = str(
+            payload.get('trade_direction')
+            or payload.get('direction')
+            or payload.get('side')
+            or ''
+        ).strip().lower()
+        if raw_direction in {'short', 'sell'} or payload.get('is_short') is True:
+            side: TechnicalSide = 'SHORT'
+        elif raw_direction in {'long', 'buy'} or payload.get('is_short') is False:
+            side = 'LONG'
+        else:
+            side = 'NONE'
+
+        trade_id = payload.get('trade_id', payload.get('id', ''))
+        return cls(
+            trade_id=str(trade_id),
+            pair=str(payload.get('pair') or ''),
+            side=side,
+            is_open=bool(payload.get('is_open', True)),
+            open_rate=_optional_float(payload.get('open_rate')),
+            amount=_optional_float(payload.get('amount')),
+            leverage=_optional_float(payload.get('leverage')),
+            open_date=_parse_datetime(payload.get('open_date') or payload.get('open_date_utc')),
+        )
 
 
 class FreqtradeTechnicalAssessment(BaseModel):
@@ -87,6 +130,28 @@ class FreqtradeOpportunity(BaseModel):
     detected_at: datetime = Field(default_factory=utc_now)
     close_price: float | None = None
     technical_strength: float | None = Field(default=None, ge=0, le=100)
+
+    # Raeved paper/shadow overlap is research context only. It does not create
+    # an executable collision with the independent Freqtrade ledger.
     coordination_state: str
-    eligible_external: bool
     coordination_reason: str
+    research_same_direction_lots: int = 0
+    research_opposing_lots: int = 0
+
+    # Hard execution eligibility is determined from Freqtrade's own open-trade
+    # ledger because standard dry/live Freqtrade allows one open trade per pair.
+    execution_collision: bool = False
+    execution_collision_trade_id: str | None = None
+    execution_collision_side: TechnicalSide = 'NONE'
+    execution_collision_reason: str = ''
+    execution_state_verified: bool = True
+    eligible_external: bool
+
+
+def _optional_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
