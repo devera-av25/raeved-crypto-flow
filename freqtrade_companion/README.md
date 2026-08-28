@@ -1,266 +1,155 @@
-# Raeved Freqtrade Observer
+# Raeved Freqtrade Companion
 
-This companion is the Freqtrade side of Raeved's integration. The current stage
-is intentionally **observation-only**.
+Freqtrade is the technical-analysis and simulated external-execution engine underneath Raeved. Raeved remains the primary dashboard and decision surface at `http://127.0.0.1:8000`.
 
-Safety boundaries:
+The recommended setup is **native Freqtrade on macOS/Linux**. Docker Compose remains only an optional fallback.
 
-- Freqtrade runs with `dry_run=true`.
-- `force_entry_enable=false`.
-- `RaevedTechnicalObserver.confirm_trade_entry()` rejects every order while
-  `RAEVED_FREQTRADE_OBSERVATION_ONLY=true`.
-- Raeved's Freqtrade client exposes read-only GET methods only.
-- Native macOS operation binds the API to `127.0.0.1`.
-- Docker remains an optional fallback and publishes port 8080 on localhost only.
+## Safety model
 
-The purpose of this stage is to let both systems generate, compare, and durably
-journal opportunities before any Freqtrade dry-run order submission is enabled.
+There are two distinct Freqtrade modes.
 
-## What it provides
+### Observation mode
 
-The bundled `RaevedTechnicalObserver` strategy analyzes Binance USD-M futures on
-5-minute candles and exposes:
+Use `user_data/config.observer.json` with:
 
-- `enter_long` / `enter_short` technical opportunities;
-- EMA 20 / EMA 50;
-- RSI 14;
-- ATR 14;
-- MACD 12/26/9;
-- volume context;
-- 20-candle breakout levels;
-- `raeved_technical_strength`;
-- `raeved_trend_side`.
+- `dry_run=true`
+- `force_entry_enable=false`
+- API bound to `127.0.0.1`
+- `RAEVED_FREQTRADE_OBSERVATION_ONLY=true`
 
-Raeved reads those values through Freqtrade's authenticated REST API.
+Freqtrade analyzes candles and exposes technical opportunities, but cannot open positions.
 
-For a Raeved-originated plan, the technical result is classified as:
+### Raeved-controlled dry-run mode
 
-```text
-confirm      Freqtrade agrees with the side/trend
-neutral      no strong supporting or opposing technical evidence
-conflict     Freqtrade has meaningful opposite technical evidence
-adjust       side/trend agrees, but execution geometry could be improved
-unavailable  Freqtrade data could not be obtained
-```
+Use `user_data/config.dryrun.json` with:
 
-`adjust` is still research metadata only. Raeved does **not** automatically
-replace its Entry/SL yet.
+- `dry_run=true`
+- Binance USD-M futures
+- isolated margin
+- `force_entry_enable=true`
+- API bound to `127.0.0.1`
 
-For Freqtrade-originated opportunities, Raeved now keeps two distinct overlap
-concepts:
+The strategy still rejects ordinary Freqtrade strategy entries. It accepts an entry only when all of these are true:
 
-```text
-Raeved paper/shadow overlap
-    → research/advisory context only
+- `RAEVED_FREQTRADE_OBSERVATION_ONLY=false`
+- `RAEVED_FREQTRADE_EXECUTION_MODE=dryrun`
+- Freqtrade itself reports `dry_run=true`
+- `force_entry_enable=true`
+- the entry tag starts with `raeved-intent:`
 
-Actual Freqtrade open trade on the pair
-    → hard executable collision
-```
+Raeved also re-checks `/show_config` immediately before every force-enter or force-exit. It refuses mutation if the running Freqtrade instance is not Binance futures, isolated margin, and dry-run.
 
-This matters because the paper/shadow ledger is counterfactual research, while
-Freqtrade's `/status` response represents the executable dry/live ledger.
-Standard Freqtrade allows only one open trade per pair.
+No Binance API key or secret is used by these bundled dry-run configs.
 
-## Recommended: native macOS / Apple Silicon
+## Native installation layout
 
-Docker is not required for Raeved. If native Freqtrade is already installed and
-`freqtrade --version` works, keep Freqtrade in its own virtual environment.
-
-Example layout:
+A typical layout is:
 
 ```text
 ~/personal-workspace/
-    raeved-crypto-flow/
-    freqtrade/
+├── raeved-crypto-flow/
+└── freqtrade/
 ```
 
-Copy the observer files from Raeved into the native Freqtrade checkout:
+Copy the current companion strategy and the mode you want into the native Freqtrade checkout:
 
 ```bash
 cd ~/personal-workspace/raeved-crypto-flow
-
-mkdir -p ~/personal-workspace/freqtrade/user_data/strategies
-
 cp freqtrade_companion/user_data/strategies/RaevedTechnicalObserver.py \
   ~/personal-workspace/freqtrade/user_data/strategies/
-
 cp freqtrade_companion/user_data/config.observer.json \
+  ~/personal-workspace/freqtrade/user_data/
+cp freqtrade_companion/user_data/config.dryrun.json \
   ~/personal-workspace/freqtrade/user_data/
 ```
 
-The checked-in native config binds the API to:
+## API credentials
 
-```text
-127.0.0.1:8080
-```
-
-It intentionally omits a disabled `telegram` block so current Freqtrade schema
-validation does not require Telegram credentials.
-
-Set API secrets directly in your local Freqtrade config or through supported
-Freqtrade environment overrides. Keep them out of git.
-
-Before every observer launch, keep the independent order-veto guard enabled:
+Keep API credentials in the Freqtrade process environment rather than committing them into JSON:
 
 ```bash
-cd ~/personal-workspace/freqtrade
-source .venv/bin/activate
-export RAEVED_FREQTRADE_OBSERVATION_ONLY=true
-
-freqtrade trade \
-  --config user_data/config.observer.json \
-  --strategy RaevedTechnicalObserver
+export FREQTRADE__API_SERVER__USERNAME='raeved-observer'
+export FREQTRADE__API_SERVER__PASSWORD='<private-password>'
+export FREQTRADE__API_SERVER__JWT_SECRET_KEY='<private-random-secret>'
+export FREQTRADE__API_SERVER__WS_TOKEN='<private-random-secret>'
 ```
 
-Verify:
-
-```bash
-curl http://127.0.0.1:8080/api/v1/ping
-```
-
-Expected:
-
-```json
-{"status":"pong"}
-```
-
-Then test one authenticated endpoint:
-
-```bash
-curl -u 'raeved-observer:YOUR_PASSWORD' \
-  http://127.0.0.1:8080/api/v1/whitelist
-```
-
-## Connect Raeved
-
-Set the connection values in the **root Raeved `.env`**:
+The Raeved root `.env` must use the same API username/password:
 
 ```text
 FREQTRADE_OBSERVATION_ENABLED=true
 FREQTRADE_API_BASE=http://127.0.0.1:8080/api/v1
 FREQTRADE_USERNAME=raeved-observer
-FREQTRADE_PASSWORD=<same password configured in native Freqtrade>
-FREQTRADE_TIMEFRAME=5m
-FREQTRADE_POLL_SECONDS=15
-FREQTRADE_POLL_CONCURRENCY=4
-FREQTRADE_MIN_STOP_ATR_MULTIPLE=1.0
-FREQTRADE_CONFLICT_GATE_ENABLED=false
+FREQTRADE_PASSWORD=<same-password>
 ```
 
-Restart Raeved after changing these values.
-
-Keep `FREQTRADE_CONFLICT_GATE_ENABLED=false` initially. In this mode Freqtrade
-is a second opinion and research source; an opposite technical assessment is
-recorded but does not veto a Raeved paper/shadow trade.
-
-Inspect:
-
-```text
-GET http://127.0.0.1:8000/api/freqtrade
-```
-
-The payload includes current opportunities, executable collision metadata,
-separate observer errors, and durable journal counts.
-
-## Durable observation journal
-
-Each active Freqtrade entry opportunity is persisted using the stable key:
-
-```text
-pair | side | candle
-```
-
-Repeated polling of the same signal candle updates the same opportunity rather
-than creating duplicates.
-
-A corresponding `observed` external execution intent is also created
-idempotently. The intent is only a durable future-work record at this stage; no
-code path submits it to Freqtrade.
-
-The journal keeps:
-
-```text
-freqtrade_opportunities
-external_execution_intents
-external_execution_events
-```
-
-Intent state transitions use compare-and-swap semantics so a stale retry cannot
-blindly advance an intent twice.
-
-## Current decision behavior
-
-### Raeved originates
-
-```text
-Threads signal
-    ↓
-Raeved source + market viability
-    ↓
-Raeved Entry / TP / SL
-    ↓
-Freqtrade technical assessment
-    ↓
-confirm / neutral / conflict / adjust
-    ↓
-Raeved paper or shadow path
-```
-
-If ATR indicates the Raeved stop is too tight, the observer can propose a wider
-SL. That proposal remains stored/logged research metadata.
-
-### Freqtrade originates
-
-```text
-Freqtrade enter_long / enter_short
-    ↓
-read actual Freqtrade /status ledger
-    ↓
-read Raeved paper/shadow overlap
-    ↓
-persist opportunity + observed intent
-    ↓
-actual Freqtrade trade already open on pair?
-    yes → eligible_external=false
-    no  → eligible_external=true
-```
-
-A same-side, opposite-side, or mixed Raeved paper position remains visible as
-research overlap, but it does not by itself hard-block the independent
-Freqtrade opportunity.
-
-No Threads signal is required for a Freqtrade-originated opportunity.
-
-## Optional Docker fallback
-
-Native operation is the recommended path for the current Apple Silicon setup,
-but Docker Compose remains available as a fallback:
+## Start observation mode
 
 ```bash
-cp .env.example .env
-docker compose pull
-docker compose up -d
+cd ~/personal-workspace/freqtrade
+source .venv/bin/activate
+export RAEVED_FREQTRADE_OBSERVATION_ONLY=true
+export RAEVED_FREQTRADE_EXECUTION_MODE=observe
+freqtrade trade \
+  --config user_data/config.observer.json \
+  --strategy RaevedTechnicalObserver
 ```
 
-The native config binds to `127.0.0.1`; Compose explicitly overrides the
-container's API listener to `0.0.0.0` so host-to-container forwarding works.
-The published host port is still restricted to:
+## Start Raeved-controlled dry-run mode
+
+Stop the observation process first. Then:
+
+```bash
+cd ~/personal-workspace/freqtrade
+source .venv/bin/activate
+export RAEVED_FREQTRADE_OBSERVATION_ONLY=false
+export RAEVED_FREQTRADE_EXECUTION_MODE=dryrun
+freqtrade trade \
+  --config user_data/config.dryrun.json \
+  --strategy RaevedTechnicalObserver
+```
+
+In the Raeved root `.env`, deliberately enable the executor:
 
 ```text
-127.0.0.1:8080:8080
+FREQTRADE_DRYRUN_EXECUTION_ENABLED=true
+FREQTRADE_DRYRUN_AUTO_AUTHORIZE=true
+FREQTRADE_DRYRUN_MIN_STRENGTH=80
+FREQTRADE_DRYRUN_RISK_BUDGET_USDT=10
+FREQTRADE_DRYRUN_MAX_STAKE_USDT=100
+FREQTRADE_DRYRUN_LEVERAGE=1
+FREQTRADE_DRYRUN_STOP_ATR_MULTIPLE=1.0
+FREQTRADE_DRYRUN_TAKE_PROFIT_RR=2.0
+FREQTRADE_DRYRUN_RETRY_DELAY_SECONDS=30
+FREQTRADE_DRYRUN_MAX_SUBMIT_ATTEMPTS=2
+FREQTRADE_DRYRUN_INTENT_MAX_AGE_SECONDS=300
+FREQTRADE_DRYRUN_MAX_CONCURRENT_TRADES=3
 ```
 
-## Do not promote yet
+Restart Raeved after changing the root `.env`.
 
-Do **not** change:
+## What Raeved controls
+
+For Freqtrade-originated opportunities, Raeved requires a verified empty Freqtrade pair ledger, fresh intent, minimum technical strength, and usable ATR before auto-authorization. It sizes stake from a fixed USDT risk budget and a maximum stake cap.
+
+For Raeved-originated social opportunities, the normal Raeved source/market/risk policy and paper execution still run first. Successful capital-gated paper authorization is mirrored into the external dry-run intent journal.
+
+Every submitted entry uses a unique `raeved-intent:<uuid>` tag. If a POST response is ambiguous, Raeved reconciles `/status` by that tag before any retry, preventing blind duplicate submission.
+
+Actual Freqtrade fill price re-anchors the stop and target geometry before Raeved monitors the simulated position. Final TP or SL causes a full Freqtrade dry-run force-exit.
+
+## Dashboard
+
+Use Raeved as the primary UI:
 
 ```text
-RAEVED_FREQTRADE_OBSERVATION_ONLY=true
+http://127.0.0.1:8000
 ```
 
-There is still no order-submission method in Raeved's Freqtrade client.
+The Futures tab contains the **Freqtrade dry-run execution** panel with runtime readiness, simulated open positions, P&L, risk/stake values, Raeved SL/TP geometry, and recent execution intents.
 
-The next phase is explicit Freqtrade **dry-run execution + reconciliation**:
-submit an already-authorized durable intent, reconcile ambiguous submissions
-against Freqtrade state, re-anchor the plan to the actual fill, and enforce
-risk-to-stop sizing before any later live-execution discussion.
+Freqtrade's `127.0.0.1:8080` API remains an implementation/backend surface rather than the normal user interface.
+
+## Docker fallback
+
+`docker-compose.yml` is retained only as an optional observer-mode fallback. Native Freqtrade is preferred when Docker overhead is undesirable.
