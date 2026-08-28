@@ -13,6 +13,7 @@ def test_freqtrade_observer_config_is_non_live_localhost_only_and_force_entry_di
     assert config['force_entry_enable'] is False
     assert config['api_server']['enabled'] is True
     assert config['api_server']['listen_ip_address'] == '127.0.0.1'
+    assert config['db_url'] == 'sqlite:///'
     assert 'telegram' not in config
     assert config['exchange']['key'] == '' and config['exchange']['secret'] == ''
 
@@ -33,5 +34,16 @@ def test_dryrun_config_is_still_non_live_localhost_only_but_force_entry_enabled(
     assert config['margin_mode'] == 'isolated'
     assert config['force_entry_enable'] is True
     assert config['api_server']['listen_ip_address'] == '127.0.0.1'
+    assert config['db_url'] == 'sqlite:///'
     assert config['exchange']['key'] == '' and config['exchange']['secret'] == ''
     assert 'telegram' not in config
+
+
+def test_native_launcher_forces_freqtrade_onto_raeved_database():
+    launcher = (COMPANION / 'run_native.sh').read_text()
+    assert 'FREQTRADE__DB_URL' in launcher
+    assert 'unify_database.py' in launcher
+    assert 'RAEVED_FREQTRADE_OBSERVATION_ONLY=false' in launcher
+    assert 'RAEVED_FREQTRADE_EXECUTION_MODE=dryrun' in launcher
+    assert 'RAEVED_FREQTRADE_OBSERVATION_ONLY=true' in launcher
+    assert 'RAEVED_FREQTRADE_EXECUTION_MODE=observe' in launcher
