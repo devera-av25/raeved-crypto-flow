@@ -16,6 +16,7 @@ from .config import get_settings
 from .dashboard import dashboard_html
 from .derived_plan import derive_raeved_plan
 from .dynamic_signal import CANDIDATE_EVENT_TYPES, evaluate_dynamic_signal
+from .execution import ExecutionContext, ExecutionPolicy, ExecutionRouter, PaperExecutionAdapter, ShadowExecutionAdapter
 from .execution_plan import build_execution_plan
 from .market import BinanceFuturesPriceFeed
 from .models import RuntimeSettingsUpdate, SocialPost
@@ -47,6 +48,17 @@ paper = FuturesPaperExecutor(
     slippage_rate=settings.paper_slippage_rate,
     leverage=settings.paper_leverage,
     maintenance_margin_rate=settings.paper_maintenance_margin_rate,
+)
+execution_policy = ExecutionPolicy(
+    store,
+    paper,
+    starting_cash_usdt=settings.starting_cash_usdt,
+    max_daily_loss_pct=settings.max_daily_loss_pct,
+    image_execution_enabled=settings.image_execution_enabled,
+)
+execution_router = ExecutionRouter(
+    PaperExecutionAdapter(paper, store),
+    ShadowExecutionAdapter(store),
 )
 
 if settings.threads_provider.strip().lower() == 'official':
@@ -192,9 +204,13 @@ def _within_threads_age_window(post_time: datetime, now: datetime | None = None)
     return (now - post_time).total_seconds() <= max_age
 
 
+def _is_watchable_entry_values(entry_kind: str, entry_low, entry_high) -> bool:
+    return str(entry_kind or 'none') != 'market_now' and (entry_low is not None or entry_high is not None)
+
+
 def _is_watchable_entry_plan(signal) -> bool:
     plan = signal.analysis.trade_plan
-    return plan.entry_kind != 'market_now' and (plan.entry_low is not None or plan.entry_high is not None)
+    return _is_watchable_entry_values(plan.entry_kind, plan.entry_low, plan.entry_high)
 
 
 async def _assess_candidate(candidate: dict, current_snapshot=None):
@@ -346,55 +362,59 @@ async def _evaluate_candidate_locked(signal_id: int) -> None:
     if execution_plan is None or not execution_plan.valid:
         return
 
-    if candidate.get('has_image_evidence') and not settings.image_execution_enabled:
-        candidate['executed'] = True
-        active_candidates.pop(signal_id, None)
-        log.info('Image-derived shadow decision recorded for %s; paper execution remains disabled', signal.symbol)
+    prices = {k.upper(): v.price for k, v in market.latest.items()}
+    mode = runtime_values['execution_mode']
+    authorization = await execution_policy.authorize_raeved(
+        mode=mode,
+        signal_id=signal_id,
+        signal=signal,
+        side=candidate['call_side'],
+        execution_plan=execution_plan,
+        reference_price=snapshot.price,
+        viability_score=viability.viability_score,
+        all_prices=prices,
+        has_image_evidence=bool(candidate.get('has_image_evidence')),
+        requested_leverage=paper.leverage,
+        now=now,
+    )
+    if not authorization.allowed or authorization.intent is None:
+        if authorization.terminal:
+            candidate['executed'] = True
+            active_candidates.pop(signal_id, None)
+            log.info('Execution policy retained %s as research-only: %s', signal.symbol, authorization.reason)
+        else:
+            log.warning('Execution policy blocked %s for signal %s: %s', signal.symbol, signal_id, authorization.reason)
         return
 
-    if runtime_values['execution_mode'] == 'shadow':
-        await store.create_shadow_plan(
-            signal_id, signal.symbol, candidate['call_side'], execution_plan.model_dump(),
-        )
-        candidate['executed'] = True
-        active_candidates.pop(signal_id, None)
+    execution_context = ExecutionContext(
+        intent=authorization.intent,
+        signal=signal,
+        execution_plan=execution_plan,
+        market_price=snapshot.price,
+        all_prices=prices,
+    )
+    result = await execution_router.execute(execution_context, mode)
+    if result.status not in {'executed', 'shadowed'}:
+        log.info('Execution adapter rejected %s for signal %s: %s', signal.symbol, signal_id, result.reason)
+        return
+
+    candidate['executed'] = True
+    active_candidates.pop(signal_id, None)
+    if result.status == 'shadowed':
         log.info('SHADOW decision recorded for %s; no paper lot opened', signal.symbol)
         return
 
-    execution_signal = signal.model_copy(update={'side': candidate['call_side']})
-    prices = {k.upper(): v.price for k, v in market.latest.items()}
-    equity = paper.portfolio.equity(prices)
-    if await store.daily_loss_limit_reached(
-        equity,
-        settings.starting_cash_usdt,
-        settings.max_daily_loss_pct,
-        now,
-    ):
-        log.warning('Daily-loss circuit breaker blocked %s for signal %s', signal.symbol, signal_id)
-        return
-
-    previous_portfolio = copy.deepcopy(paper.portfolio)
-    trade = paper.simulate(execution_signal, snapshot.price, prices, execution_plan=execution_plan)
-    if not trade:
-        return
-
-    try:
-        await store.save_trade_and_account_state(trade, paper.state_dump())
-    except Exception:
-        paper.portfolio = previous_portfolio
-        raise
-    candidate['executed'] = True
-    active_candidates.pop(signal_id, None)
     log.info(
-        'FUTURES PAPER %s %s source_quality=%s market_V=%s fill=%s weighted_RR=%s TP_origin=%s SL_origin=%s',
+        'FUTURES PAPER %s %s source_quality=%s market_V=%s fill=%s weighted_RR=%s TP_origin=%s SL_origin=%s intent=%s',
         candidate['call_side'],
         signal.symbol,
         signal.score,
         viability.viability_score,
-        trade.fill_price,
+        result.fill_price if result.fill_price is not None else execution_plan.entry_price,
         execution_plan.weighted_target_rr,
         execution_plan.targets_origin,
         execution_plan.stop_origin,
+        authorization.intent.id,
     )
 
 
@@ -817,22 +837,42 @@ async def _enrich_recent_viability(data: dict, limit: int = 30) -> None:
 
         viability_payload = assessment.model_dump()
         age_gate_ok = _within_threads_age_window(post_time, now)
+        entry_watch_gate_ok = False
+        if not age_gate_ok and _is_watchable_entry_values(
+            source_entry_kind, row.get('entry_low'), row.get('entry_high')
+        ):
+            age_seconds = max(0.0, (now - post_time).total_seconds())
+            if age_seconds <= int(runtime_values['entry_watch_seconds']):
+                entry_values = [value for value in (row.get('entry_low'), row.get('entry_high')) if value is not None]
+                if entry_values:
+                    low = min(float(value) for value in entry_values)
+                    high = max(float(value) for value in entry_values)
+                    entry_watch_gate_ok = bool(
+                        not source_performance.stop_loss_touched
+                        and not source_performance.tp_hit_count
+                        and low <= float(snapshot.price) <= high
+                    )
+        eligibility_window_ok = age_gate_ok or entry_watch_gate_ok
         viability_payload['age_gate_ok'] = age_gate_ok
+        viability_payload['entry_watch_gate_ok'] = entry_watch_gate_ok
+        viability_payload['eligibility_window'] = (
+            'post_age' if age_gate_ok else 'explicit_entry_watch' if entry_watch_gate_ok else 'expired'
+        )
         viability_payload['threads_max_post_age_seconds'] = int(runtime_values['threads_max_post_age_seconds'])
-        if not age_gate_ok:
+        viability_payload['entry_watch_seconds'] = int(runtime_values['entry_watch_seconds'])
+        if not eligibility_window_ok:
             viability_payload['execution_ok'] = False
             viability_payload['status'] = 'age_window_expired'
-            viability_payload['label'] = 'POST AGE WINDOW EXPIRED'
+            viability_payload['label'] = 'POST/ENTRY WATCH WINDOW EXPIRED'
             viability_payload['reason'] = (
-                f"Post age {viability_payload.get('post_age_seconds', 0):.1f}s exceeds "
-                f"THREADS_MAX_POST_AGE_SECONDS={runtime_values['threads_max_post_age_seconds']}. "
-                'Market viability remains research-only after the sole freshness window expires.'
+                f"Post exceeds THREADS_MAX_POST_AGE_SECONDS={runtime_values['threads_max_post_age_seconds']} "
+                f"and no valid explicit-entry retest remains inside ENTRY_WATCH_SECONDS={runtime_values['entry_watch_seconds']}."
             )
         row['viability'] = viability_payload
         row['execution_plan_preview'] = execution_preview.model_dump() if execution_preview else None
         if int(row.get('trades') or 0) > 0:
             row['execution_status'] = 'executed'
-        elif age_gate_ok and assessment.execution_ok and execution_preview is not None and execution_preview.valid:
+        elif eligibility_window_ok and assessment.execution_ok and execution_preview is not None and execution_preview.valid:
             row['execution_status'] = 'eligible'
         else:
             row['execution_status'] = 'research'
@@ -881,7 +921,7 @@ async def lifespan(app: FastAPI):
     await vision.close()
 
 
-app = FastAPI(title='Raeved Crypto Futures Flow', version='0.12.0', lifespan=lifespan)
+app = FastAPI(title='Raeved Crypto Futures Flow', version='0.13.0', lifespan=lifespan)
 
 
 @app.get('/health')
@@ -903,12 +943,14 @@ async def health() -> dict:
         'signal_threshold': float(runtime_values['min_signal_score']),
         'paper_leverage': paper.leverage,
         'execution_mode': runtime_values['execution_mode'],
+        'execution_router': 'paper+shadow-adapters',
         'threads_max_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
+        'entry_watch_seconds': int(runtime_values['entry_watch_seconds']),
         'research_post_age_seconds': int(runtime_values['threads_max_post_age_seconds']),
         'entry_max_deviation_pct': float(runtime_values['entry_max_deviation_pct']),
         'viability_engine': 'threads-age-gate+source-pre-detection+adaptive-market-plan+fill-frozen-execution+market-V',
         'signal_filter': 'fresh-current-signals-only',
-        'freshness_policy': 'THREADS_MAX_POST_AGE_SECONDS-only',
+        'freshness_policy': 'post-age-window+explicit-entry-retest-watch',
         'position_attribution': 'open-signal-lots-with-execution-plans',
         'position_management': 'per-lot-tp-scaleout+sl-close',
         'liquidation_model': 'simplified-isolated-maintenance-margin',
@@ -979,12 +1021,17 @@ async def get_runtime_settings_endpoint() -> dict:
             'binance_futures_rest_base': settings.binance_futures_rest_base,
             'binance_futures_ws_base': settings.binance_futures_ws_base,
         },
-        'not_yet_enforced': {
+        'implemented': {
             'max_daily_loss_pct': settings.max_daily_loss_pct,
-            'liquidation_model': 'simplified isolated-margin approximation; not Binance bracket-exact',
+            'paper_account_restart_restore': 'paper_account_state is restored on startup',
             'funding_payments': 'published Binance funding settlements for open lots; no projected funding',
+        },
+        'limitations': {
+            'liquidation_model': 'simplified isolated-margin approximation; not Binance bracket-exact',
             'candidate_restart_reconstruction': 'not implemented',
-            'open_position_restart_reconstruction': 'not implemented',
+        },
+        'not_yet_enforced': {
+            'candidate_restart_reconstruction': 'not implemented',
         },
     }
 
