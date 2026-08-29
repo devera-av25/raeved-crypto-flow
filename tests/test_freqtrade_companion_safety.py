@@ -33,6 +33,7 @@ def test_dryrun_config_is_still_non_live_localhost_only_but_force_entry_enabled(
     assert config['trading_mode'] == 'futures'
     assert config['margin_mode'] == 'isolated'
     assert config['force_entry_enable'] is True
+    assert config['max_open_trades'] == 20
     assert config['api_server']['listen_ip_address'] == '127.0.0.1'
     assert config['db_url'] == 'sqlite:///'
     assert config['exchange']['key'] == '' and config['exchange']['secret'] == ''
