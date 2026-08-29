@@ -41,7 +41,6 @@ def _row_datetime(row: dict[str, Any]) -> datetime | None:
         except ValueError:
             return None
     elif (number := _number(value)) is not None:
-        # Freqtrade dataframe serialization may expose milliseconds.
         if number > 10_000_000_000:
             number /= 1000.0
         parsed = datetime.fromtimestamp(number, tz=timezone.utc)
@@ -58,6 +57,18 @@ def _strategy_side(row: dict[str, Any]) -> TechnicalSide:
     if short_signal and not long_signal:
         return 'SHORT'
     return 'NONE'
+
+
+def _signal_class(row: dict[str, Any]) -> str:
+    explicit = str(row.get('raeved_signal_class') or '').strip().lower()
+    if explicit and explicit != 'none':
+        return explicit
+    tag = str(row.get('enter_tag') or '').strip().lower()
+    if 'trend_continuation' in tag:
+        return 'trend_continuation'
+    if 'breakout' in tag:
+        return 'breakout'
+    return 'unknown' if _strategy_side(row) != 'NONE' else 'none'
 
 
 def _trend_votes(row: dict[str, Any]) -> tuple[TechnicalSide, list[str]]:
@@ -137,6 +148,7 @@ def assess_frame(
         )
 
     strategy_side = _strategy_side(row)
+    signal_class = _signal_class(row)
     trend_side, trend_votes = _trend_votes(row)
     strength = _technical_strength(row, strategy_side, trend_side)
     close = _number(row.get('close'))
@@ -167,20 +179,20 @@ def assess_frame(
     if requested_side == 'NONE':
         alignment = 'confirm' if strategy_side != 'NONE' else 'neutral'
         reason = (
-            f'Freqtrade generated an active {strategy_side} entry signal.'
+            f'Freqtrade generated an active {signal_class} {strategy_side} entry signal.'
             if strategy_side != 'NONE'
             else 'No active Freqtrade entry signal on the latest analyzed candle.'
         )
     elif strategy_side != 'NONE' and strategy_side != requested_side:
         alignment = 'conflict'
-        reason = f'Freqtrade active entry signal is {strategy_side}, opposite Raeved {requested_side}.'
+        reason = f'Freqtrade active {signal_class} entry signal is {strategy_side}, opposite Raeved {requested_side}.'
     elif strategy_side == requested_side:
         if adjustment_reasons:
             alignment = 'adjust'
             reason = 'Freqtrade agrees with the Raeved side but proposes execution-geometry changes. ' + ' '.join(adjustment_reasons)
         else:
             alignment = 'confirm'
-            reason = f'Freqtrade has an active {requested_side} entry signal aligned with Raeved.'
+            reason = f'Freqtrade has an active {signal_class} {requested_side} entry signal aligned with Raeved.'
     elif trend_side != 'NONE' and trend_side != requested_side:
         alignment = 'conflict' if strength is not None and strength >= 70 else 'neutral'
         reason = (
@@ -198,11 +210,16 @@ def assess_frame(
         alignment = 'neutral'
         reason = 'Freqtrade has no active entry signal or strong opposing trend on the latest analyzed candle.'
 
-    indicators = {
-        key: row.get(key)
-        for key in ('rsi', 'macd', 'macdsignal', 'macd_signal', 'atr', 'ema_fast', 'ema_slow')
-        if key in row
-    }
+    indicator_keys = (
+        'rsi', 'macd', 'macdsignal', 'macd_signal', 'atr', 'atr_pct',
+        'ema_fast', 'ema_slow', 'ema_fast_slope_pct', 'ema_distance_atr',
+        'volume', 'volume_mean_20', 'volume_ratio_20',
+        'breakout_high_20', 'breakout_low_20',
+        'raeved_long_strength', 'raeved_short_strength', 'raeved_technical_strength',
+    )
+    indicators = {key: row.get(key) for key in indicator_keys if key in row}
+    indicators['signal_class'] = signal_class
+    indicators['enter_tag'] = row.get('enter_tag')
     if trend_votes:
         indicators['trend_votes'] = trend_votes
 
@@ -212,6 +229,7 @@ def assess_frame(
         requested_side=requested_side,
         strategy_signal_side=strategy_side,
         trend_side=trend_side,
+        signal_class=signal_class,
         alignment=alignment,
         technical_strength=strength,
         close_price=close,
