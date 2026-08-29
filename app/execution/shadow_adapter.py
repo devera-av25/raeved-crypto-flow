@@ -1,4 +1,5 @@
 from ..store import Store
+from .diagnostics import record_execution_diagnostic
 from .models import ExecutionContext, ExecutionResult
 
 
@@ -19,11 +20,34 @@ class ShadowExecutionAdapter:
                 status='rejected',
                 reason='shadow lifecycle requires a persisted Raeved signal id',
             )
-        await self.store.create_shadow_plan(
+        try:
+            await self.store.create_shadow_plan(
+                signal_id,
+                context.intent.symbol,
+                context.intent.side,
+                context.execution_plan.model_dump(),
+            )
+        except Exception as exc:
+            await record_execution_diagnostic(
+                self.store,
+                signal_id,
+                status='failed',
+                stage='shadow_adapter',
+                reason=f'shadow lifecycle persistence failed: {exc}',
+                terminal=False,
+            )
+            raise
+        await record_execution_diagnostic(
+            self.store,
             signal_id,
-            context.intent.symbol,
-            context.intent.side,
-            context.execution_plan.model_dump(),
+            status='shadowed',
+            stage='shadow_adapter',
+            reason='frozen shadow lifecycle recorded',
+            terminal=True,
+            details={
+                'symbol': context.intent.symbol,
+                'side': context.intent.side,
+            },
         )
         return ExecutionResult(
             intent_id=context.intent.id,
