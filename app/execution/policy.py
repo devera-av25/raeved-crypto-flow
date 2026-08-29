@@ -5,6 +5,7 @@ from ..execution_plan import PaperExecutionPlan
 from ..models import Signal
 from ..paper import FuturesPaperExecutor
 from ..store import Store
+from .diagnostics import record_execution_diagnostic
 from .models import ExecutionIntent, ExecutionMode
 
 
@@ -39,6 +40,25 @@ class ExecutionPolicy:
         self.max_daily_loss_pct = float(max_daily_loss_pct)
         self.image_execution_enabled = bool(image_execution_enabled)
 
+    async def _record(
+        self,
+        signal_id: int,
+        *,
+        status: str,
+        reason: str,
+        terminal: bool,
+        details: dict | None = None,
+    ) -> None:
+        await record_execution_diagnostic(
+            self.store,
+            signal_id,
+            status=status,
+            stage='execution_policy',
+            reason=reason,
+            terminal=terminal,
+            details=details,
+        )
+
     async def authorize_raeved(
         self,
         *,
@@ -57,16 +77,27 @@ class ExecutionPolicy:
     ) -> AuthorizationDecision:
         side = str(side or '').upper()
         if side not in {'LONG', 'SHORT'}:
-            return AuthorizationDecision(False, True, 'unsupported execution side')
+            reason = 'unsupported execution side'
+            await self._record(signal_id, status='blocked', reason=reason, terminal=True)
+            return AuthorizationDecision(False, True, reason)
         if not execution_plan.valid:
-            return AuthorizationDecision(False, False, 'execution plan is invalid')
+            reason = 'execution plan is invalid'
+            await self._record(signal_id, status='blocked', reason=reason, terminal=False)
+            return AuthorizationDecision(False, False, reason)
 
         if has_image_evidence and not self.image_execution_enabled:
-            return AuthorizationDecision(
-                False,
-                True,
-                'image-derived execution remains disabled; research decision retained only',
+            reason = 'image-derived execution remains disabled; research decision retained only'
+            await self._record(
+                signal_id,
+                status='research_only',
+                reason=reason,
+                terminal=True,
+                details={
+                    'has_image_evidence': True,
+                    'image_execution_enabled': False,
+                },
             )
+            return AuthorizationDecision(False, True, reason)
 
         # Shadow lifecycle tracking carries no portfolio capital, so account
         # drawdown must not prevent research observation. Capital-bearing
@@ -79,11 +110,18 @@ class ExecutionPolicy:
                 self.max_daily_loss_pct,
                 now,
             ):
-                return AuthorizationDecision(
-                    False,
-                    False,
-                    'daily-loss circuit breaker is active',
+                reason = 'daily-loss circuit breaker is active'
+                await self._record(
+                    signal_id,
+                    status='blocked',
+                    reason=reason,
+                    terminal=False,
+                    details={
+                        'equity_usdt': equity,
+                        'max_daily_loss_pct': self.max_daily_loss_pct,
+                    },
                 )
+                return AuthorizationDecision(False, False, reason)
 
         intent = ExecutionIntent(
             origin='raeved',
@@ -107,5 +145,18 @@ class ExecutionPolicy:
             has_image_evidence=bool(has_image_evidence),
             created_at=now,
             expires_at=expires_at,
+        )
+        await self._record(
+            signal_id,
+            status='authorized',
+            reason='all execution-policy gates passed',
+            terminal=False,
+            details={
+                'mode': mode,
+                'viability_score': float(viability_score),
+                'planned_entry_price': float(execution_plan.entry_price),
+                'stop_loss': float(execution_plan.stop_loss),
+                'targets': [float(value) for value in execution_plan.targets],
+            },
         )
         return AuthorizationDecision(True, False, 'authorized', intent)
