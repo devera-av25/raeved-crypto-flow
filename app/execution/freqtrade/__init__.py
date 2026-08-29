@@ -6,6 +6,7 @@ from .journal import FreqtradeJournal
 from .models import FreqtradeOpenTrade, FreqtradeOpportunity, FreqtradePairFrame, FreqtradeTechnicalAssessment
 from .monitor import FreqtradeObservationService as _ObservationService
 from .observed_visibility import install_observed_visibility
+from .open_trade_identity import resolve_open_trade_intents
 from .shadow_patch import install_shadow_research_patch
 from .research_integrity import install_research_integrity_guards
 from .symbols import to_freqtrade_pair, to_raeved_symbol
@@ -24,6 +25,7 @@ class FreqtradeObservationService(_ObservationService):
         settings = get_settings()
         self.dryrun_executor = None
         self._dryrun_intents = []
+        self._open_trade_intents = []
         if self.journal is not None:
             self.dryrun_executor = FreqtradeDryRunExecutor(
                 self.client,
@@ -67,6 +69,14 @@ class FreqtradeObservationService(_ObservationService):
                     if block_reason and not merged.get('execution_last_error'):
                         merged['execution_last_error'] = block_reason
                 self._dryrun_intents.append(merged)
+
+            self._open_trade_intents = await resolve_open_trade_intents(
+                journal=self.journal,
+                store=self.dryrun_executor.store,
+                open_trades=self.dryrun_executor.latest_trades,
+                recent_intents=self._dryrun_intents,
+                recent_executions=self.dryrun_executor.latest_executions,
+            )
         return opportunities
 
     def payload(self) -> dict:
@@ -79,6 +89,7 @@ class FreqtradeObservationService(_ObservationService):
             'research': {},
         }
         payload['dryrun_execution']['intents'] = list(self._dryrun_intents)
+        payload['dryrun_execution']['open_trade_intents'] = list(self._open_trade_intents)
         return payload
 
 
