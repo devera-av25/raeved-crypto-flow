@@ -5,16 +5,16 @@ import numpy as np
 import talib.abstract as ta
 from pandas import DataFrame
 
-from freqtrade.strategy import IStrategy
+from freqtrade.strategy import IStrategy, informative
 
 
 class RaevedTechnicalObserver(IStrategy):
     """Explainable technical observer controlled by Raeved's durable executor.
 
-    Phase 5 exposes two research entry classes through the analyzed dataframe:
-    ``breakout`` and ``trend_continuation``. Native Freqtrade strategy entries
-    remain vetoed; only Raeved force-enter requests carrying a trusted
-    ``raeved-intent:<uuid>`` tag can create a dry-run trade.
+    The executable/research setup remains a 5-minute ``breakout`` or
+    ``trend_continuation`` signal. Phase 6 additionally exposes completed 15m and
+    1h informative context through Freqtrade's analyzed dataframe. Informative
+    context is observational only and does not change the Phase-5/V1 entry rules.
     """
 
     INTERFACE_VERSION = 3
@@ -25,6 +25,48 @@ class RaevedTechnicalObserver(IStrategy):
     minimal_roi = {'0': 10.0}
     stoploss = -0.10
     use_exit_signal = False
+
+    @staticmethod
+    def _populate_context(dataframe: DataFrame) -> DataFrame:
+        """Calculate context fields shared by the 15m and 1h informative frames."""
+        dataframe['ema_fast'] = ta.EMA(dataframe, timeperiod=20)
+        dataframe['ema_slow'] = ta.EMA(dataframe, timeperiod=50)
+        dataframe['rsi'] = ta.RSI(dataframe, timeperiod=14)
+        dataframe['atr'] = ta.ATR(dataframe, timeperiod=14)
+        macd = ta.MACD(dataframe, fastperiod=12, slowperiod=26, signalperiod=9)
+        dataframe['macd'] = macd['macd']
+        dataframe['macdsignal'] = macd['macdsignal']
+        dataframe['volume_mean_20'] = dataframe['volume'].rolling(20).mean()
+        dataframe['volume_ratio_20'] = dataframe['volume'] / dataframe['volume_mean_20']
+        dataframe['ema_fast_slope_pct'] = (
+            (dataframe['ema_fast'] / dataframe['ema_fast'].shift(3)) - 1.0
+        ) * 100.0
+        dataframe['atr_pct'] = (dataframe['atr'] / dataframe['close']) * 100.0
+        dataframe['ema_distance_atr'] = (
+            (dataframe['close'] - dataframe['ema_fast']).abs()
+            / dataframe['atr'].replace(0, np.nan)
+        )
+        dataframe['raeved_context_side'] = np.select(
+            [
+                (dataframe['ema_fast'] > dataframe['ema_slow'])
+                & (dataframe['ema_fast_slope_pct'] > 0)
+                & (dataframe['macd'] > dataframe['macdsignal']),
+                (dataframe['ema_fast'] < dataframe['ema_slow'])
+                & (dataframe['ema_fast_slope_pct'] < 0)
+                & (dataframe['macd'] < dataframe['macdsignal']),
+            ],
+            ['LONG', 'SHORT'],
+            default='NONE',
+        )
+        return dataframe
+
+    @informative('15m')
+    def populate_indicators_15m(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        return self._populate_context(dataframe)
+
+    @informative('1h')
+    def populate_indicators_1h(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        return self._populate_context(dataframe)
 
     def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
         dataframe['ema_fast'] = ta.EMA(dataframe, timeperiod=20)
@@ -90,8 +132,8 @@ class RaevedTechnicalObserver(IStrategy):
         )
 
         # Continuation candidates deliberately require an established trend but
-        # avoid chasing price more than 0.75 ATR away from EMA20. This creates a
-        # second research cohort without reducing the strength floor below 80.
+        # avoid chasing price more than 0.75 ATR away from EMA20. This remains
+        # exactly the V1 rule; higher-timeframe context is not a V1 entry filter.
         long_continuation = (
             ~long_breakout
             & (dataframe['raeved_long_strength'] >= 80)
