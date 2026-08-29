@@ -46,9 +46,14 @@ class FreqtradePairFrame(BaseModel):
                     rows.append(dict(item))
                 elif isinstance(item, list) and columns:
                     rows.append({column: item[index] if index < len(item) else None for index, column in enumerate(columns)})
-        return cls(pair=str(payload.get('pair') or ''), timeframe=str(payload.get('timeframe') or ''),
-                   strategy=str(payload.get('strategy') or '') or None, columns=columns, rows=rows,
-                   last_analyzed=_parse_datetime(payload.get('last_analyzed')))
+        return cls(
+            pair=str(payload.get('pair') or ''),
+            timeframe=str(payload.get('timeframe') or ''),
+            strategy=str(payload.get('strategy') or '') or None,
+            columns=columns,
+            rows=rows,
+            last_analyzed=_parse_datetime(payload.get('last_analyzed')),
+        )
 
     @property
     def latest(self) -> dict[str, Any] | None:
@@ -87,16 +92,24 @@ class FreqtradeOpenTrade(BaseModel):
         else:
             side = 'NONE'
         return cls(
-            trade_id=str(payload.get('trade_id', payload.get('id', ''))), pair=str(payload.get('pair') or ''), side=side,
-            is_open=bool(payload.get('is_open', True)), enter_tag=str(payload.get('enter_tag')) if payload.get('enter_tag') is not None else None,
-            open_rate=_optional_float(payload.get('open_rate')), current_rate=_optional_float(payload.get('current_rate')),
-            amount=_optional_float(payload.get('amount')), stake_amount=_optional_float(payload.get('stake_amount')),
-            leverage=_optional_float(payload.get('leverage')), profit_ratio=_optional_float(payload.get('profit_ratio')),
-            profit_abs=_optional_float(payload.get('profit_abs')), stop_loss_abs=_optional_float(payload.get('stop_loss_abs')),
+            trade_id=str(payload.get('trade_id', payload.get('id', ''))),
+            pair=str(payload.get('pair') or ''),
+            side=side,
+            is_open=bool(payload.get('is_open', True)),
+            enter_tag=str(payload.get('enter_tag')) if payload.get('enter_tag') is not None else None,
+            open_rate=_optional_float(payload.get('open_rate')),
+            current_rate=_optional_float(payload.get('current_rate')),
+            amount=_optional_float(payload.get('amount')),
+            stake_amount=_optional_float(payload.get('stake_amount')),
+            leverage=_optional_float(payload.get('leverage')),
+            profit_ratio=_optional_float(payload.get('profit_ratio')),
+            profit_abs=_optional_float(payload.get('profit_abs')),
+            stop_loss_abs=_optional_float(payload.get('stop_loss_abs')),
             liquidation_price=_optional_float(payload.get('liquidation_price')),
             open_date=_parse_datetime(payload.get('open_date') or payload.get('open_date_utc')),
             open_fill_date=_parse_datetime(payload.get('open_fill_date') or payload.get('open_fill_date_utc')),
-            close_rate=_optional_float(payload.get('close_rate')), close_date=_parse_datetime(payload.get('close_date') or payload.get('close_date_utc')),
+            close_rate=_optional_float(payload.get('close_rate')),
+            close_date=_parse_datetime(payload.get('close_date') or payload.get('close_date_utc')),
             exit_reason=str(payload.get('exit_reason')) if payload.get('exit_reason') is not None else None,
             has_open_orders=bool(payload.get('has_open_orders', False)),
         )
@@ -108,6 +121,7 @@ class FreqtradeTechnicalAssessment(BaseModel):
     requested_side: TechnicalSide = 'NONE'
     strategy_signal_side: TechnicalSide = 'NONE'
     trend_side: TechnicalSide = 'NONE'
+    signal_class: str = 'none'
     alignment: TechnicalAlignment
     technical_strength: float | None = Field(default=None, ge=0, le=100)
     close_price: float | None = None
@@ -125,6 +139,7 @@ class FreqtradeOpportunity(BaseModel):
     pair: str
     symbol: str
     side: Literal['LONG', 'SHORT']
+    signal_class: str = 'unknown'
     strategy: str | None = None
     timeframe: str
     candle_at: datetime | None = None
@@ -145,6 +160,9 @@ class FreqtradeOpportunity(BaseModel):
 
 
 def _optional_float(value: Any) -> float | None:
-    if value is None: return None
-    try: return float(value)
-    except (TypeError, ValueError): return None
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
