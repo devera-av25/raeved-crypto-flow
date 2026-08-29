@@ -21,7 +21,8 @@ raeved-futures.db
 │   ├── paper_trades
 │   ├── paper_exit_events / paper_funding_events
 │   ├── external_execution_intents / external_execution_events
-│   └── freqtrade_dryrun_executions
+│   ├── freqtrade_dryrun_executions
+│   └── freqtrade_shadow_executions
 └── Freqtrade tables
     ├── trades
     ├── orders
@@ -30,7 +31,7 @@ raeved-futures.db
     └── other Freqtrade persistence tables
 ```
 
-Raeved never writes directly into Freqtrade's `trades` or `orders` tables. Freqtrade never writes into Raeved's intent or paper-trading tables.
+Raeved never writes directly into Freqtrade's `trades` or `orders` tables. Freqtrade never writes into Raeved's intent, paper-trading, or shadow-research tables.
 
 Older Raeved databases used the generic name `trades` for Raeved paper fills. Raeved now migrates that legacy table to `paper_trades` only when its columns prove it is the old Raeved schema. A Freqtrade-shaped `trades` table is left untouched.
 
@@ -185,20 +186,57 @@ FREQTRADE_DRYRUN_TAKE_PROFIT_RR=2.0
 FREQTRADE_DRYRUN_RETRY_DELAY_SECONDS=30
 FREQTRADE_DRYRUN_MAX_SUBMIT_ATTEMPTS=2
 FREQTRADE_DRYRUN_INTENT_MAX_AGE_SECONDS=300
-FREQTRADE_DRYRUN_MAX_CONCURRENT_TRADES=3
+FREQTRADE_DRYRUN_MAX_CONCURRENT_TRADES=20
+FREQTRADE_DRYRUN_RESERVED_FREQTRADE_SLOTS=10
+FREQTRADE_SHADOW_DUPLICATE_RESEARCH_ENABLED=true
 ```
 
 Restart Raeved after changing the root `.env`.
 
 ## What Raeved controls
 
-For Freqtrade-originated opportunities, Raeved requires a verified empty Freqtrade pair ledger, fresh intent, minimum technical strength, and usable ATR before auto-authorization. It sizes stake from a fixed USDT risk budget and a maximum stake cap.
+For Freqtrade-originated opportunities, Raeved requires a fresh qualifying technical signal, minimum technical strength, usable ATR, verified native trade state, and available native capacity before auto-authorization. It sizes stake from a fixed USDT risk budget and a maximum stake cap.
 
 For Raeved-originated social opportunities, the normal Raeved source/market/risk policy and paper execution still run first. Successful capital-gated paper authorization is mirrored into the external dry-run intent journal.
 
 Every submitted entry uses a unique `raeved-intent:<uuid>` tag. If a POST response is ambiguous, Raeved reconciles `/status` by that tag before any retry, preventing blind duplicate submission.
 
 Actual Freqtrade fill price re-anchors the stop and target geometry before Raeved monitors the simulated position. Final TP or SL causes a full Freqtrade dry-run force-exit.
+
+## Duplicate FT-signal research
+
+Standard Freqtrade execution cannot represent multiple independent open trades for the same pair. During Phase-5 research, that native limitation must not censor later technical signals.
+
+With:
+
+```text
+FREQTRADE_SHADOW_DUPLICATE_RESEARCH_ENABLED=true
+```
+
+Raeved handles every qualifying FT-originated signal immediately:
+
+```text
+pair free + native capacity available
+→ native Freqtrade dry-run
+
+pair already open/pending OR native research capacity full
+→ independent Raeved FT-shadow trade
+```
+
+The shadow path:
+
+- never calls `/forceenter` or `/forceexit`
+- freezes the signal-time entry, ATR stop, 2R target, signal class, strength, and indicator snapshot
+- never waits for the native pair to become free and never replays the old signal later
+- starts with its own `shadow_open` intent state and closes as `shadow_closed`
+- keeps native and shadow rows physically separate in SQLite
+- merges them only in research analytics with `execution_mode=native|shadow`
+- does not use signal-candle high/low extrema, because those may have happened before the shadow entry was frozen
+- if both TP and SL are touched in one later 5m candle and sequence cannot be resolved, records an ambiguous closed outcome with no realized-R score instead of guessing
+
+Unsafe/misconfigured Freqtrade state is **not** converted into a new shadow trade. If dry-run/futures/isolated safety checks or trade-state verification fail, new intents remain observed and the blocker stays visible. Shadowing is reserved for structural research constraints such as one-pair occupancy, pending same-pair native intent, or full native research capacity.
+
+This duplicate-shadow mechanism is research infrastructure. The intended long-term production model remains one native Freqtrade position per pair, with any later add/reduce behavior implemented only after the research dataset demonstrates which subsequent signals improve expectancy.
 
 ## Dashboard
 
@@ -208,7 +246,9 @@ Use Raeved as the primary UI:
 http://127.0.0.1:8000
 ```
 
-The Futures tab contains the **Freqtrade dry-run execution** panel with runtime readiness, simulated open positions, P&L, risk/stake values, Raeved SL/TP geometry, and recent execution intents.
+The Futures tab contains the **Freqtrade dry-run execution** panel with runtime readiness, simulated open native positions, P&L, risk/stake values, Raeved SL/TP geometry, and recent execution intents.
+
+It also contains **Freqtrade duplicate-signal research**, which separates combined FT research from native and shadow scored outcomes, shows open shadow trades, and exposes the exact reason a signal could not be represented as a new native trade.
 
 Freqtrade's `127.0.0.1:8080` API remains an implementation/backend surface rather than the normal user interface.
 
