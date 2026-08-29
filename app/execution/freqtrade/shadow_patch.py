@@ -48,6 +48,15 @@ def install_shadow_research_patch() -> None:
         self.latest_executions = combined[:250]
         self.latest_research = await self.research_summary.summarize()
 
+    async def _manage_existing_shadows(self: FreqtradeDryRunExecutor) -> None:
+        if not self.shadow_duplicate_research_enabled:
+            return
+        try:
+            await self.shadow_research.manage_open()
+            self.latest_shadow_error = self.shadow_research.last_error
+        except Exception as exc:
+            self.latest_shadow_error = f'FT shadow scoring failed: {exc}'
+
     async def tick_with_shadow(self: FreqtradeDryRunExecutor, opportunities) -> None:
         self.last_run_at = datetime.now(timezone.utc)
         if not self.enabled:
@@ -61,54 +70,27 @@ def install_shadow_research_patch() -> None:
             self.ready = config_reason is None
 
             if config_reason:
+                # Unsafe/misconfigured native state is not a research substitute.
+                # Keep new intents observed and expose the blocker; only already-open
+                # shadow lifecycles may continue mutation-free scoring.
                 self.last_error = config_reason
                 try:
                     open_trades = await self.client.status()
                 except Exception:
                     open_trades = []
-                if self.auto_authorize and self.shadow_duplicate_research_enabled:
-                    try:
-                        await self.shadow_research.capture_blocked(
-                            opportunities,
-                            open_pairs={t.pair for t in open_trades},
-                            native_reserved_pairs=set(),
-                            native_slots=0,
-                            global_block_reason=config_reason,
-                        )
-                    except Exception as exc:
-                        self.latest_shadow_error = f'FT shadow capture failed: {exc}'
-                try:
-                    await self.shadow_research.manage_open()
-                    if self.shadow_research.last_error:
-                        self.latest_shadow_error = self.shadow_research.last_error
-                except Exception as exc:
-                    self.latest_shadow_error = f'FT shadow scoring failed: {exc}'
+                await _manage_existing_shadows(self)
                 await snapshot_with_shadow(self, open_trades)
                 return
 
             try:
                 open_trades = await self.client.status()
             except FreqtradeClientError as exc:
-                # Native state is unknown, so native execution stays fail-closed.
-                # The technical observation itself is still valuable and can be
-                # captured safely as mutation-free shadow research.
+                # Native trade state cannot be verified, so neither native entry nor
+                # a new substitute shadow is created. This keeps operational outages
+                # distinct from structural one-pair/capacity research blockers.
                 self.ready = False
                 self.last_error = f'Freqtrade native state unavailable: {exc}'
-                if self.auto_authorize and self.shadow_duplicate_research_enabled:
-                    try:
-                        await self.shadow_research.capture_blocked(
-                            opportunities,
-                            open_pairs=set(),
-                            native_reserved_pairs=set(),
-                            native_slots=0,
-                            global_block_reason=self.last_error,
-                        )
-                    except Exception as shadow_exc:
-                        self.latest_shadow_error = f'FT shadow capture failed: {shadow_exc}'
-                try:
-                    await self.shadow_research.manage_open()
-                except Exception as shadow_exc:
-                    self.latest_shadow_error = f'FT shadow scoring failed: {shadow_exc}'
+                await _manage_existing_shadows(self)
                 await snapshot_with_shadow(self, [])
                 return
 
@@ -144,24 +126,13 @@ def install_shadow_research_patch() -> None:
             open_trades = await self.client.status()
             await self._reconcile_existing(open_trades)
             await self._manage_exits(open_trades)
-
-            if self.shadow_duplicate_research_enabled:
-                try:
-                    await self.shadow_research.manage_open()
-                    if self.shadow_research.last_error:
-                        self.latest_shadow_error = self.shadow_research.last_error
-                except Exception as exc:
-                    self.latest_shadow_error = f'FT shadow scoring failed: {exc}'
+            await _manage_existing_shadows(self)
 
             self.last_error = None
             await snapshot_with_shadow(self, await self.client.status())
         except Exception as exc:
             self.last_error = f'Freqtrade dry-run executor failed: {exc}'
-            try:
-                if self.shadow_duplicate_research_enabled:
-                    await self.shadow_research.manage_open()
-            except Exception as shadow_exc:
-                self.latest_shadow_error = f'FT shadow scoring failed: {shadow_exc}'
+            await _manage_existing_shadows(self)
             try:
                 await snapshot_with_shadow(self, await self.client.status())
             except Exception:
