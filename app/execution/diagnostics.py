@@ -143,8 +143,11 @@ async def _read_execution_context(path: str, signal_ids: list[int]) -> tuple[dic
             ids,
         )).fetchall()
         decision_rows = await (await db.execute(
-            f'''SELECT signal_id, gate_results_json, market_features_json
-                FROM signal_decisions WHERE signal_id IN ({placeholders})''',
+            f'''SELECT d.signal_id, d.gate_results_json, d.market_features_json,
+                       s.evidence_json
+                FROM signal_decisions d
+                LEFT JOIN signals s ON s.id = d.signal_id
+                WHERE d.signal_id IN ({placeholders})''',
             ids,
         )).fetchall()
 
@@ -170,6 +173,7 @@ async def _read_execution_context(path: str, signal_ids: list[int]) -> tuple[dic
         decisions[int(row['signal_id'])] = {
             'gates': _json_dict(row['gate_results_json']),
             'market': _json_dict(row['market_features_json']),
+            'evidence': _json_dict(row['evidence_json']),
         }
     return current, dict(history), decisions
 
@@ -202,6 +206,36 @@ def _freqtrade_conflict(decision: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _legacy_image_block(decision: dict[str, Any]) -> dict[str, Any] | None:
+    """Recover pre-ledger image blocks from already persisted evidence/gates."""
+    try:
+        from ..config import get_settings
+        if get_settings().image_execution_enabled:
+            return None
+    except Exception:
+        return None
+
+    gates = decision.get('gates') if isinstance(decision, dict) else {}
+    evidence = decision.get('evidence') if isinstance(decision, dict) else {}
+    if not isinstance(gates, dict) or gates.get('execution_ok') is not True:
+        return None
+    images = evidence.get('image') if isinstance(evidence, dict) else None
+    if not isinstance(images, list) or not images:
+        return None
+    return {
+        'status': 'research_only',
+        'stage': 'execution_policy',
+        'reason': 'image-derived execution remains disabled; research decision retained only',
+        'terminal': True,
+        'details': {
+            'has_image_evidence': True,
+            'image_execution_enabled': False,
+            'recovered_from_legacy_decision': True,
+        },
+        'updated_at': None,
+    }
+
+
 def install_store_analytics_patch() -> None:
     """Overlay durable execution diagnostics onto Store.analytics responses."""
     original = Store.analytics
@@ -224,9 +258,12 @@ def install_store_analytics_patch() -> None:
             if signal_id is None:
                 continue
             signal_id = int(signal_id)
+            decision = decisions.get(signal_id, {})
             diagnostic = current.get(signal_id)
             if diagnostic is None:
-                diagnostic = _freqtrade_conflict(decisions.get(signal_id, {}))
+                diagnostic = _freqtrade_conflict(decision)
+            if diagnostic is None:
+                diagnostic = _legacy_image_block(decision)
             # An actual paper trade is authoritative if a stale non-executed
             # diagnostic somehow survives from an older build.
             if row.get('trades'):
