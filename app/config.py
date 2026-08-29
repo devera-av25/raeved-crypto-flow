@@ -59,8 +59,6 @@ class Settings(BaseSettings):
 
     # Explicit Freqtrade dry-run executor. This remains off unless the operator
     # deliberately enables both Raeved and the separate Freqtrade dry-run config.
-    # The executor checks /show_config before every mutation and refuses to act
-    # unless Freqtrade reports dry_run=true, futures mode and force-entry enabled.
     freqtrade_dryrun_execution_enabled: bool = False
     freqtrade_dryrun_auto_authorize: bool = True
     freqtrade_dryrun_min_strength: float = 80.0
@@ -75,6 +73,9 @@ class Settings(BaseSettings):
     # Research capacity rather than a risk target. Closed-trade sample size, not
     # simultaneous positions, is what should drive strategy conclusions.
     freqtrade_dryrun_max_concurrent_trades: int = 20
+    # Social-origin external mirroring is capped at max_concurrent minus this
+    # reservation, preventing the social cohort from starving FT-origin research.
+    freqtrade_dryrun_reserved_freqtrade_slots: int = 10
 
     entry_max_deviation_pct: float = 0.03
 
