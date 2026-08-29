@@ -6,10 +6,12 @@ from .journal import FreqtradeJournal
 from .models import FreqtradeOpenTrade, FreqtradeOpportunity, FreqtradePairFrame, FreqtradeTechnicalAssessment
 from .monitor import FreqtradeObservationService as _ObservationService
 from .observed_visibility import install_observed_visibility
+from .shadow_patch import install_shadow_research_patch
 from .symbols import to_freqtrade_pair, to_raeved_symbol
 
 
 install_observed_visibility()
+install_shadow_research_patch()
 
 
 class FreqtradeObservationService(_ObservationService):
@@ -39,6 +41,11 @@ class FreqtradeObservationService(_ObservationService):
                 max_concurrent_trades=settings.freqtrade_dryrun_max_concurrent_trades,
                 reserved_freqtrade_slots=settings.freqtrade_dryrun_reserved_freqtrade_slots,
                 timeframe=self.timeframe,
+                shadow_duplicate_research_enabled=getattr(
+                    settings,
+                    'freqtrade_shadow_duplicate_research_enabled',
+                    True,
+                ),
             )
 
     async def poll_opportunities(self):
