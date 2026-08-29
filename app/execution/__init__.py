@@ -1,3 +1,4 @@
+from .diagnostics import install_store_analytics_patch, record_execution_diagnostic
 from .coordination import PositionCoordination, evaluate_raeved_position_overlap
 from .models import ExecutionContext, ExecutionIntent, ExecutionResult
 from .paper_adapter import PaperExecutionAdapter
@@ -16,4 +17,6 @@ __all__ = [
     'PositionCoordination',
     'ShadowExecutionAdapter',
     'evaluate_raeved_position_overlap',
+    'install_store_analytics_patch',
+    'record_execution_diagnostic',
 ]
