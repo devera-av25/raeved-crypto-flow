@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 from .execution_plan import PaperExecutionPlan
 from .models import AIAnalysis, PaperExit, PaperFunding, PaperTrade, Signal
+from .open_market_symbols import track_market_symbol
 
 
 @dataclass
@@ -70,14 +71,17 @@ class PaperPortfolio:
 
     def gross_notional(self, prices: dict[str, float]) -> float:
         total = 0.0
-        for symbol, _lot, quantity in self._iter_open_lots():
-            total += quantity * max(0.0, float(prices.get(symbol, 0.0) or 0.0))
+        for symbol, lot, quantity in self._iter_open_lots():
+            # Exposure reporting must stay conservative while a restored/dynamic
+            # contract is waiting for its fresh mark-price listener.
+            price = max(0.0, float(prices.get(symbol, 0.0) or lot.get('fill_price') or 0.0))
+            total += quantity * price
         return total
 
     def net_notional(self, prices: dict[str, float]) -> float:
         total = 0.0
         for symbol, lot, quantity in self._iter_open_lots():
-            price = max(0.0, float(prices.get(symbol, 0.0) or 0.0))
+            price = max(0.0, float(prices.get(symbol, 0.0) or lot.get('fill_price') or 0.0))
             side = str(lot.get('side') or '').upper()
             sign = 1.0 if side == 'LONG' else -1.0 if side == 'SHORT' else 0.0
             total += sign * quantity * price
@@ -158,6 +162,10 @@ class PaperPortfolio:
             return
 
         self.open_lots[symbol] = lots
+        # Dynamic contracts must remain discoverable by the market feed across
+        # process restarts. ``from_state`` reaches this same path for every
+        # restored open symbol before the feed starts.
+        track_market_symbol(symbol)
         long_lots = [lot for lot in lots if str(lot.get('side') or '').upper() == 'LONG']
         short_lots = [lot for lot in lots if str(lot.get('side') or '').upper() == 'SHORT']
         long_qty = sum(float(lot['quantity']) for lot in long_lots)
