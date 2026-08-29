@@ -25,6 +25,9 @@ def test_strategy_only_accepts_explicit_raeved_dryrun_intent_tags():
     assert "startswith('raeved-intent:')" in strategy
     assert "self.config.get('dry_run') is True" in strategy
     assert "self.config.get('force_entry_enable') is True" in strategy
+    assert "'breakout'" in strategy
+    assert "'trend_continuation'" in strategy
+    assert "raeved_signal_class" in strategy
 
 
 def test_dryrun_config_is_still_non_live_localhost_only_but_force_entry_enabled():
@@ -34,6 +37,7 @@ def test_dryrun_config_is_still_non_live_localhost_only_but_force_entry_enabled(
     assert config['margin_mode'] == 'isolated'
     assert config['force_entry_enable'] is True
     assert config['max_open_trades'] == 20
+    assert len(config['exchange']['pair_whitelist']) >= 20
     assert config['api_server']['listen_ip_address'] == '127.0.0.1'
     assert config['db_url'] == 'sqlite:///'
     assert config['exchange']['key'] == '' and config['exchange']['secret'] == ''
