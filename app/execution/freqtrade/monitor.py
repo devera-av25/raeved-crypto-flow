@@ -123,14 +123,13 @@ class FreqtradeObservationService:
                     reason='The contract is not in Freqtrade current whitelist/analyzed pair set.',
                 )
             frame = await self.client.pair_candles(pair, self.timeframe, limit=3)
-            result = assess_frame(
+            return assess_frame(
                 frame,
                 requested_side=str(side).upper(),
                 planned_entry_price=float(planned_entry_price),
                 planned_stop_loss=float(planned_stop_loss),
                 minimum_stop_atr_multiple=self.minimum_stop_atr_multiple,
             )
-            return result
         except (FreqtradeClientError, ValueError) as exc:
             self.last_poll_error = str(exc)
             self._refresh_last_error()
@@ -144,12 +143,7 @@ class FreqtradeObservationService:
             )
 
     async def poll_opportunities(self) -> list[FreqtradeOpportunity]:
-        """Observe independent Freqtrade entries with two distinct overlap ledgers.
-
-        Raeved paper/shadow overlap is advisory research context. A hard execution
-        collision is derived only from Freqtrade's actual /status open-trade
-        ledger. No trade is submitted by this service.
-        """
+        """Observe independent Freqtrade entries with separate research/execution ledgers."""
         if not self.configured:
             self.latest_opportunities = {}
             return []
@@ -163,15 +157,12 @@ class FreqtradeObservationService:
             return list(self.latest_opportunities.values())
 
         self.last_poll_error = None
-
         trade_state_verified = True
         open_trades: list[FreqtradeOpenTrade] = []
         try:
             open_trades = await self.client.status()
             self.last_trade_state_error = None
         except FreqtradeClientError as exc:
-            # Continue observing technical signals, but do not mark them
-            # externally eligible when the executable ledger cannot be verified.
             trade_state_verified = False
             self.last_trade_state_error = str(exc)
 
@@ -214,16 +205,19 @@ class FreqtradeObservationService:
                     collision_reason = 'No open Freqtrade trade exists for this pair.'
 
                 candle_key = assessment.candle_at.isoformat() if assessment.candle_at else 'latest'
+                signal_class = assessment.signal_class or 'unknown'
                 return FreqtradeOpportunity(
-                    key=f'{pair}|{side}|{candle_key}',
+                    key=f'{pair}|{side}|{signal_class}|{candle_key}',
                     pair=pair,
                     symbol=symbol,
                     side=side,
+                    signal_class=signal_class,
                     strategy=assessment.strategy,
                     timeframe=self.timeframe,
                     candle_at=assessment.candle_at,
                     close_price=assessment.close_price,
                     technical_strength=assessment.technical_strength,
+                    indicators=dict(assessment.indicators),
                     coordination_state=research.state,
                     coordination_reason=research.reason,
                     research_same_direction_lots=research.same_direction_lots,
@@ -254,8 +248,6 @@ class FreqtradeObservationService:
                 self.journal_summary = await self.journal.summary()
                 self.last_journal_error = None
             except Exception as exc:
-                # Persistence failure must be visible but cannot mutate technical
-                # assessment results or accidentally create an execution path.
                 self.last_journal_error = f'Freqtrade journal persistence failed: {exc}'
 
         self._refresh_last_error()
