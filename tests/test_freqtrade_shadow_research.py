@@ -87,6 +87,10 @@ class ShadowClient:
         return next((row for row in self.open if str(row.trade_id) == str(trade_id)), None)
 
 
+def recent_signal_candle() -> datetime:
+    return datetime.now(timezone.utc) - timedelta(minutes=1)
+
+
 def opportunity(signal_candle: datetime) -> FreqtradeOpportunity:
     return FreqtradeOpportunity(
         key=f'BTC/USDT:USDT|LONG|breakout|{signal_candle.isoformat()}',
@@ -121,7 +125,7 @@ async def seed(journal: FreqtradeJournal, opp: FreqtradeOpportunity):
 
 @pytest.mark.asyncio
 async def test_occupied_pair_is_shadowed_immediately_and_never_replayed_natively(tmp_path):
-    signal_candle = datetime(2026, 8, 29, 2, 0, tzinfo=timezone.utc)
+    signal_candle = recent_signal_candle()
     path = str(tmp_path / 'raeved.db')
     client = ShadowClient(signal_candle)
     journal = FreqtradeJournal(path)
@@ -147,7 +151,7 @@ async def test_occupied_pair_is_shadowed_immediately_and_never_replayed_natively
     # The native pair becomes free later, but this old signal must remain the
     # already-frozen shadow observation rather than becoming a delayed entry.
     client.open = []
-    client.frame_candle = signal_candle + timedelta(minutes=5)
+    client.frame_candle = datetime.now(timezone.utc) + timedelta(minutes=5)
     await executor.tick([opp])
     assert client.enter_calls == 0
     current = next(row for row in await journal.list_intents() if row['id'] == intent['id'])
@@ -156,7 +160,7 @@ async def test_occupied_pair_is_shadowed_immediately_and_never_replayed_natively
 
 @pytest.mark.asyncio
 async def test_shadow_tp_closes_and_scores_separately_from_native(tmp_path):
-    signal_candle = datetime(2026, 8, 29, 2, 0, tzinfo=timezone.utc)
+    signal_candle = recent_signal_candle()
     path = str(tmp_path / 'raeved.db')
     client = ShadowClient(signal_candle)
     journal = FreqtradeJournal(path)
@@ -165,7 +169,7 @@ async def test_shadow_tp_closes_and_scores_separately_from_native(tmp_path):
     executor = FreqtradeDryRunExecutor(client, journal, path, enabled=True)
     await executor.tick([opp])
 
-    client.frame_candle = signal_candle + timedelta(minutes=5)
+    client.frame_candle = datetime.now(timezone.utc) + timedelta(minutes=5)
     client.low = 99.5
     client.high = 104.2
     client.close = 103.8
@@ -191,7 +195,7 @@ async def test_shadow_tp_closes_and_scores_separately_from_native(tmp_path):
 
 @pytest.mark.asyncio
 async def test_shadow_same_candle_tp_and_sl_is_closed_but_unscored(tmp_path):
-    signal_candle = datetime(2026, 8, 29, 2, 0, tzinfo=timezone.utc)
+    signal_candle = recent_signal_candle()
     path = str(tmp_path / 'raeved.db')
     client = ShadowClient(signal_candle)
     journal = FreqtradeJournal(path)
@@ -200,7 +204,7 @@ async def test_shadow_same_candle_tp_and_sl_is_closed_but_unscored(tmp_path):
     executor = FreqtradeDryRunExecutor(client, journal, path, enabled=True)
     await executor.tick([opp])
 
-    client.frame_candle = signal_candle + timedelta(minutes=5)
+    client.frame_candle = datetime.now(timezone.utc) + timedelta(minutes=5)
     client.low = 97.5
     client.high = 104.5
     client.close = 101.0
@@ -217,3 +221,31 @@ async def test_shadow_same_candle_tp_and_sl_is_closed_but_unscored(tmp_path):
     assert shadow['realized_r'] is None
     assert executor.latest_research['freqtrade_shadow']['closed'] == 1
     assert executor.latest_research['freqtrade_shadow']['scored'] == 0
+
+
+@pytest.mark.asyncio
+async def test_shadow_ignores_high_low_from_candle_that_started_before_entry(tmp_path):
+    signal_candle = recent_signal_candle()
+    path = str(tmp_path / 'raeved.db')
+    client = ShadowClient(signal_candle)
+    journal = FreqtradeJournal(path)
+    opp = opportunity(signal_candle)
+    intent = await seed(journal, opp)
+    executor = FreqtradeDryRunExecutor(client, journal, path, enabled=True)
+    await executor.tick([opp])
+
+    # This candle started before the shadow was actually opened. Its high says TP
+    # was touched, but that high could have occurred pre-entry and must be ignored.
+    client.frame_candle = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    client.low = 99.5
+    client.high = 104.5
+    client.close = 103.8
+    await executor.tick([])
+    current = next(row for row in await journal.list_intents() if row['id'] == intent['id'])
+    assert current['state'] == 'shadow_open'
+
+    # A candle which starts after entry may use its complete extrema safely.
+    client.frame_candle = datetime.now(timezone.utc) + timedelta(minutes=5)
+    await executor.tick([])
+    current = next(row for row in await journal.list_intents() if row['id'] == intent['id'])
+    assert current['state'] == 'shadow_closed'
