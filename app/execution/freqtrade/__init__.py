@@ -7,11 +7,13 @@ from .models import FreqtradeOpenTrade, FreqtradeOpportunity, FreqtradePairFrame
 from .monitor import FreqtradeObservationService as _ObservationService
 from .observed_visibility import install_observed_visibility
 from .shadow_patch import install_shadow_research_patch
+from .research_integrity import install_research_integrity_guards
 from .symbols import to_freqtrade_pair, to_raeved_symbol
 
 
 install_observed_visibility()
 install_shadow_research_patch()
+install_research_integrity_guards()
 
 
 class FreqtradeObservationService(_ObservationService):
