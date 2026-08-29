@@ -7,6 +7,7 @@ import httpx
 import websockets
 
 from .models import MarketSnapshot
+from .open_market_symbols import tracked_market_symbols
 
 log = logging.getLogger(__name__)
 
@@ -357,6 +358,42 @@ class BinanceFuturesPriceFeed:
             self._start_listener(key)
         return snap
 
+    async def reconcile_tracked_symbols(self) -> int:
+        """Recover live mark coverage for every contract backing an open paper lot.
+
+        Restored paper state can contain dynamic contracts that were discovered
+        by a previous process and are therefore absent from the configured symbol
+        list. The registry is rebuilt while the paper account is restored. This
+        reconciliation performs an immediate REST refresh and, while the feed is
+        running, restores a missing WebSocket listener. It also refreshes stale
+        marks during transient WebSocket outages instead of leaving an open lot
+        unpriced indefinitely.
+        """
+
+        tracked = sorted(tracked_market_symbols())
+        if not tracked:
+            return 0
+
+        semaphore = asyncio.Semaphore(6)
+
+        async def recover(symbol: str) -> bool:
+            key = symbol.lower()
+            current = self.get(key)
+            task = self._tasks.get(key)
+            listener_missing = self._running and (task is None or task.done())
+            if (
+                key in self.symbols
+                and current is not None
+                and self._is_fresh(current)
+                and not listener_missing
+            ):
+                return False
+            async with semaphore:
+                return await self.ensure_price(symbol) is not None
+
+        results = await asyncio.gather(*(recover(symbol) for symbol in tracked))
+        return sum(1 for recovered in results if recovered)
+
     async def _listen(self, symbol: str) -> None:
         url = f'{self.ws_base}/{symbol}@markPrice@1s'
         retry_seconds = 1
@@ -389,7 +426,14 @@ class BinanceFuturesPriceFeed:
         for symbol in sorted(self.symbols):
             self._start_listener(symbol)
         try:
-            await asyncio.Future()
+            while True:
+                try:
+                    await self.reconcile_tracked_symbols()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception('Open-paper mark-price reconciliation failed')
+                await asyncio.sleep(5)
         finally:
             self._running = False
             for task in self._tasks.values():
