@@ -9,7 +9,7 @@ from .symbols import to_freqtrade_pair, to_raeved_symbol
 
 
 class FreqtradeObservationService(_ObservationService):
-    """Phase-3 observer plus opt-in Raeved-controlled Freqtrade dry-run execution."""
+    """Observer plus Raeved-controlled Freqtrade dry-run/research execution."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -18,7 +18,9 @@ class FreqtradeObservationService(_ObservationService):
         self._dryrun_intents = []
         if self.journal is not None:
             self.dryrun_executor = FreqtradeDryRunExecutor(
-                self.client, self.journal, settings.database_path,
+                self.client,
+                self.journal,
+                settings.database_path,
                 enabled=settings.freqtrade_dryrun_execution_enabled,
                 auto_authorize=settings.freqtrade_dryrun_auto_authorize,
                 min_strength=settings.freqtrade_dryrun_min_strength,
@@ -31,6 +33,7 @@ class FreqtradeObservationService(_ObservationService):
                 max_submit_attempts=settings.freqtrade_dryrun_max_submit_attempts,
                 intent_max_age_seconds=settings.freqtrade_dryrun_intent_max_age_seconds,
                 max_concurrent_trades=settings.freqtrade_dryrun_max_concurrent_trades,
+                reserved_freqtrade_slots=settings.freqtrade_dryrun_reserved_freqtrade_slots,
                 timeframe=self.timeframe,
             )
 
@@ -41,7 +44,8 @@ class FreqtradeObservationService(_ObservationService):
             executions = {x['intent_id']: x for x in self.dryrun_executor.latest_executions}
             self._dryrun_intents = []
             for intent in await self.journal.list_intents(limit=100):
-                merged = dict(intent); execution = executions.get(intent.get('id'))
+                merged = dict(intent)
+                execution = executions.get(intent.get('id'))
                 if execution:
                     merged.update({f'execution_{k}': v for k, v in execution.items() if k != 'intent_id'})
                 self._dryrun_intents.append(merged)
@@ -50,7 +54,11 @@ class FreqtradeObservationService(_ObservationService):
     def payload(self) -> dict:
         payload = super().payload()
         payload['dryrun_execution'] = self.dryrun_executor.payload() if self.dryrun_executor else {
-            'enabled': False, 'ready': False, 'open_trades': [], 'executions': []
+            'enabled': False,
+            'ready': False,
+            'open_trades': [],
+            'executions': [],
+            'research': {},
         }
         payload['dryrun_execution']['intents'] = list(self._dryrun_intents)
         return payload
@@ -72,8 +80,10 @@ def _install_dashboard_extension() -> None:
     original = viability_module.viability_ui_injection
     if getattr(original, '_raeved_freqtrade_extended', False):
         return
+
     def combined_injection() -> str:
         return original() + freqtrade_ui_injection()
+
     combined_injection._raeved_freqtrade_extended = True  # type: ignore[attr-defined]
     viability_module.viability_ui_injection = combined_injection
 
