@@ -72,7 +72,9 @@ class Settings(BaseSettings):
     freqtrade_dryrun_retry_delay_seconds: int = 30
     freqtrade_dryrun_max_submit_attempts: int = 2
     freqtrade_dryrun_intent_max_age_seconds: int = 300
-    freqtrade_dryrun_max_concurrent_trades: int = 3
+    # Research capacity rather than a risk target. Closed-trade sample size, not
+    # simultaneous positions, is what should drive strategy conclusions.
+    freqtrade_dryrun_max_concurrent_trades: int = 20
 
     entry_max_deviation_pct: float = 0.03
 
