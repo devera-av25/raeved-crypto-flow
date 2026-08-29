@@ -1,4 +1,5 @@
 import json
+import logging
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any
@@ -6,6 +7,9 @@ from typing import Any
 import aiosqlite
 
 from ..store import Store
+
+
+log = logging.getLogger(__name__)
 
 
 def _now() -> str:
@@ -55,50 +59,57 @@ async def record_execution_diagnostic(
     terminal: bool = False,
     details: dict[str, Any] | None = None,
 ) -> None:
-    """Persist the latest execution state and an append-only event trail.
+    """Persist latest execution state plus an append-only event trail.
 
-    This is intentionally independent from market viability. A signal can be
-    technically eligible while execution is blocked by a later policy, adapter,
-    Freqtrade coordination, or account-risk gate. Those states must never be
-    inferred away by the dashboard.
+    Diagnostics are fail-soft by design: observability must never become a new
+    execution gate. A persistence problem is logged, while the trading decision
+    continues unchanged.
     """
     if signal_id is None:
         return
-    path = _path(store_or_path)
-    await _ensure(path)
-    now = _now()
-    payload = json.dumps(details or {}, default=str)
-    normalized_status = str(status or 'blocked').strip().lower()
-    normalized_stage = str(stage or 'execution').strip().lower()
-    normalized_reason = str(reason or 'execution state changed').strip()
-    async with aiosqlite.connect(path, timeout=15) as db:
-        await db.execute('PRAGMA busy_timeout=15000')
-        await db.execute(
-            '''INSERT INTO signal_execution_events
-                   (signal_id,status,stage,reason,terminal,details_json,created_at)
-               VALUES (?,?,?,?,?,?,?)''',
-            (
-                int(signal_id), normalized_status, normalized_stage,
-                normalized_reason, int(bool(terminal)), payload, now,
-            ),
+    try:
+        path = _path(store_or_path)
+        await _ensure(path)
+        now = _now()
+        payload = json.dumps(details or {}, default=str)
+        normalized_status = str(status or 'blocked').strip().lower()
+        normalized_stage = str(stage or 'execution').strip().lower()
+        normalized_reason = str(reason or 'execution state changed').strip()
+        async with aiosqlite.connect(path, timeout=15) as db:
+            await db.execute('PRAGMA busy_timeout=15000')
+            await db.execute(
+                '''INSERT INTO signal_execution_events
+                       (signal_id,status,stage,reason,terminal,details_json,created_at)
+                   VALUES (?,?,?,?,?,?,?)''',
+                (
+                    int(signal_id), normalized_status, normalized_stage,
+                    normalized_reason, int(bool(terminal)), payload, now,
+                ),
+            )
+            await db.execute(
+                '''INSERT INTO signal_execution_diagnostics
+                       (signal_id,status,stage,reason,terminal,details_json,updated_at)
+                   VALUES (?,?,?,?,?,?,?)
+                   ON CONFLICT(signal_id) DO UPDATE SET
+                       status=excluded.status,
+                       stage=excluded.stage,
+                       reason=excluded.reason,
+                       terminal=excluded.terminal,
+                       details_json=excluded.details_json,
+                       updated_at=excluded.updated_at''',
+                (
+                    int(signal_id), normalized_status, normalized_stage,
+                    normalized_reason, int(bool(terminal)), payload, now,
+                ),
+            )
+            await db.commit()
+    except Exception:
+        log.exception(
+            'Execution diagnostic persistence failed for signal %s status=%s stage=%s',
+            signal_id,
+            status,
+            stage,
         )
-        await db.execute(
-            '''INSERT INTO signal_execution_diagnostics
-                   (signal_id,status,stage,reason,terminal,details_json,updated_at)
-               VALUES (?,?,?,?,?,?,?)
-               ON CONFLICT(signal_id) DO UPDATE SET
-                   status=excluded.status,
-                   stage=excluded.stage,
-                   reason=excluded.reason,
-                   terminal=excluded.terminal,
-                   details_json=excluded.details_json,
-                   updated_at=excluded.updated_at''',
-            (
-                int(signal_id), normalized_status, normalized_stage,
-                normalized_reason, int(bool(terminal)), payload, now,
-            ),
-        )
-        await db.commit()
 
 
 def _json_dict(value: Any) -> dict[str, Any]:
@@ -201,7 +212,12 @@ def install_store_analytics_patch() -> None:
         data = await original(self, *args, **kwargs)
         rows = list(data.get('recent_outcomes') or [])
         signal_ids = [int(row['signal_id']) for row in rows if row.get('signal_id') is not None]
-        current, history, decisions = await _read_execution_context(self.path, signal_ids)
+        try:
+            current, history, decisions = await _read_execution_context(self.path, signal_ids)
+        except Exception as exc:
+            log.exception('Execution diagnostics analytics overlay failed')
+            data['execution_diagnostics_error'] = str(exc)
+            return data
 
         for row in rows:
             signal_id = row.get('signal_id')
