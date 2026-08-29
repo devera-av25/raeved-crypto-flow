@@ -5,7 +5,11 @@ from .executor import FreqtradeDryRunExecutor
 from .journal import FreqtradeJournal
 from .models import FreqtradeOpenTrade, FreqtradeOpportunity, FreqtradePairFrame, FreqtradeTechnicalAssessment
 from .monitor import FreqtradeObservationService as _ObservationService
+from .observed_visibility import install_observed_visibility
 from .symbols import to_freqtrade_pair, to_raeved_symbol
+
+
+install_observed_visibility()
 
 
 class FreqtradeObservationService(_ObservationService):
@@ -48,6 +52,11 @@ class FreqtradeObservationService(_ObservationService):
                 execution = executions.get(intent.get('id'))
                 if execution:
                     merged.update({f'execution_{k}': v for k, v in execution.items() if k != 'intent_id'})
+                if merged.get('origin') == 'freqtrade' and merged.get('state') == 'observed':
+                    decision = merged.get('decision') if isinstance(merged.get('decision'), dict) else {}
+                    block_reason = str(decision.get('execution_block_reason') or '').strip()
+                    if block_reason and not merged.get('execution_last_error'):
+                        merged['execution_last_error'] = block_reason
                 self._dryrun_intents.append(merged)
         return opportunities
 
