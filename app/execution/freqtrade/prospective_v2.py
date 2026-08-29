@@ -88,19 +88,29 @@ def evaluate_v2_candidate(opportunity: FreqtradeOpportunity) -> tuple[bool, str]
 
 
 def _metric(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    scored = [row for row in rows if int(row.get('research_scored') or 0) == 1 and _num(row.get('realized_r')) is not None]
+    scored = [
+        row for row in rows
+        if int(row.get('research_scored') or 0) == 1
+        and _num(row.get('realized_r')) is not None
+    ]
     values = [float(row['realized_r']) for row in scored]
     wins = [value for value in values if value > 0]
     losses = [value for value in values if value < 0]
     positive = sum(wins)
     negative = abs(sum(losses))
+    # Keep API JSON standards-compliant: no Infinity when the early cohort has
+    # winners but no losses yet. The dashboard renders None as unavailable.
+    profit_factor = (positive / negative) if negative > 0 else None
     return {
         'closed': sum(1 for row in rows if row.get('status') == 'closed'),
         'scored': len(values),
-        'excluded': sum(1 for row in rows if row.get('status') == 'closed' and int(row.get('research_scored') or 0) == 0),
+        'excluded': sum(
+            1 for row in rows
+            if row.get('status') == 'closed' and int(row.get('research_scored') or 0) == 0
+        ),
         'win_rate': (len(wins) / len(values)) if values else None,
         'expectancy_r': (sum(values) / len(values)) if values else None,
-        'profit_factor_r': (positive / negative) if negative > 0 else (None if not positive else float('inf')),
+        'profit_factor_r': profit_factor,
         'avg_win_r': (sum(wins) / len(wins)) if wins else None,
         'avg_loss_r': (sum(losses) / len(losses)) if losses else None,
     }
@@ -378,24 +388,40 @@ class FreqtradeProspectiveV2Research:
             await db.commit()
 
     async def _all_rows(self) -> list[dict[str, Any]]:
+        """Return V2 rows and classify the corresponding V1 representation safely."""
         await self.init()
         async with aiosqlite.connect(self.path, timeout=15) as db:
             db.row_factory = aiosqlite.Row
             cur = await db.execute(
-                '''SELECT v.*,
-                    CASE
-                      WHEN EXISTS(SELECT 1 FROM freqtrade_shadow_executions s WHERE s.intent_id=v.source_intent_id)
-                        THEN 'shadow'
-                      WHEN EXISTS(SELECT 1 FROM freqtrade_dryrun_executions d WHERE d.intent_id=v.source_intent_id)
-                        THEN 'native'
-                      ELSE 'unresolved'
-                    END AS underlying_mode
-                   FROM freqtrade_v2_research v
-                   WHERE v.research_version=?
-                   ORDER BY v.opened_at DESC''',
+                '''SELECT * FROM freqtrade_v2_research
+                   WHERE research_version=? ORDER BY opened_at DESC''',
                 (V2_RESEARCH_VERSION,),
             )
-            return [dict(row) for row in await cur.fetchall()]
+            rows = [dict(row) for row in await cur.fetchall()]
+
+            table_cur = await db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN (?,?)",
+                ('freqtrade_shadow_executions', 'freqtrade_dryrun_executions'),
+            )
+            existing = {str(row['name']) for row in await table_cur.fetchall()}
+            shadow_ids: set[str] = set()
+            native_ids: set[str] = set()
+            if 'freqtrade_shadow_executions' in existing:
+                ids_cur = await db.execute('SELECT intent_id FROM freqtrade_shadow_executions')
+                shadow_ids = {str(row['intent_id']) for row in await ids_cur.fetchall()}
+            if 'freqtrade_dryrun_executions' in existing:
+                ids_cur = await db.execute('SELECT intent_id FROM freqtrade_dryrun_executions')
+                native_ids = {str(row['intent_id']) for row in await ids_cur.fetchall()}
+
+        for row in rows:
+            intent_id = str(row.get('source_intent_id') or '')
+            if intent_id and intent_id in shadow_ids:
+                row['underlying_mode'] = 'shadow'
+            elif intent_id and intent_id in native_ids:
+                row['underlying_mode'] = 'native'
+            else:
+                row['underlying_mode'] = 'unresolved'
+        return rows
 
     async def payload(self, recent_limit: int = 50) -> dict[str, Any]:
         if not self.enabled:
@@ -415,7 +441,9 @@ class FreqtradeProspectiveV2Research:
                 'open': sum(1 for row in rows if row.get('status') == 'open'),
                 'captured': len(rows),
                 'distinct_pairs': len({row.get('pair') for row in rows if row.get('pair')}),
-                'distinct_signal_candles': len({row.get('signal_candle_at') for row in rows if row.get('signal_candle_at')}),
+                'distinct_signal_candles': len({
+                    row.get('signal_candle_at') for row in rows if row.get('signal_candle_at')
+                }),
             })
             by_mode = []
             for mode in ('native', 'shadow', 'unresolved'):
