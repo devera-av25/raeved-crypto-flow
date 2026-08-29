@@ -210,13 +210,25 @@ def assess_frame(
         alignment = 'neutral'
         reason = 'Freqtrade has no active entry signal or strong opposing trend on the latest analyzed candle.'
 
-    indicator_keys = (
+    indicator_keys = [
         'rsi', 'macd', 'macdsignal', 'macd_signal', 'atr', 'atr_pct',
         'ema_fast', 'ema_slow', 'ema_fast_slope_pct', 'ema_distance_atr',
         'volume', 'volume_mean_20', 'volume_ratio_20',
         'breakout_high_20', 'breakout_low_20',
         'raeved_long_strength', 'raeved_short_strength', 'raeved_technical_strength',
-    )
+    ]
+    # Freqtrade's @informative decorator merges only completed higher-timeframe
+    # candles into the 5m dataframe and suffixes their columns. Preserve those
+    # fields verbatim so Phase-6 research never recomputes them outside Freqtrade.
+    for timeframe in ('15m', '1h'):
+        indicator_keys.extend([
+            f'rsi_{timeframe}', f'macd_{timeframe}', f'macdsignal_{timeframe}',
+            f'atr_{timeframe}', f'atr_pct_{timeframe}',
+            f'ema_fast_{timeframe}', f'ema_slow_{timeframe}',
+            f'ema_fast_slope_pct_{timeframe}', f'ema_distance_atr_{timeframe}',
+            f'volume_{timeframe}', f'volume_mean_20_{timeframe}', f'volume_ratio_20_{timeframe}',
+            f'raeved_context_side_{timeframe}',
+        ])
     indicators = {key: row.get(key) for key in indicator_keys if key in row}
     indicators['signal_class'] = signal_class
     indicators['enter_tag'] = row.get('enter_tag')
