@@ -76,6 +76,11 @@ class Settings(BaseSettings):
     # Social-origin external mirroring is capped at max_concurrent minus this
     # reservation, preventing the social cohort from starving FT-origin research.
     freqtrade_dryrun_reserved_freqtrade_slots: int = 10
+    # Research-only: when a qualifying FT signal cannot be represented as a new
+    # native trade (same pair already open, native capacity full, or native state
+    # unavailable), freeze it immediately as an independent shadow outcome.
+    # This path never calls a Freqtrade mutation endpoint.
+    freqtrade_shadow_duplicate_research_enabled: bool = True
 
     entry_max_deviation_pct: float = 0.03
 
