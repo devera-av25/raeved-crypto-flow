@@ -5,12 +5,12 @@ import pytest
 from app.execution.diagnostics import record_execution_diagnostic
 from app.execution.policy import ExecutionPolicy
 from app.execution_diagnostics_ui import execution_diagnostics_ui_injection
-from app.models import AIAnalysis, Signal, SocialPost
+from app.models import AIAnalysis, ImageEvidence, Signal, SignalEvidence, SocialPost
 from app.paper import FuturesPaperExecutor
 from app.store import Store
 
 
-async def _seed_actionable_signal(store: Store) -> tuple[int, Signal]:
+async def _seed_actionable_signal(store: Store, *, with_image: bool = False) -> tuple[int, Signal]:
     now = datetime.now(timezone.utc)
     post = SocialPost(
         id='diag-post',
@@ -30,6 +30,11 @@ async def _seed_actionable_signal(store: Store) -> tuple[int, Signal]:
         urgency=.8,
         risk=.2,
     )
+    evidence = SignalEvidence(
+        image=[
+            ImageEvidence(media_url='https://example.invalid/wld.png', sha256='abc123')
+        ] if with_image else []
+    )
     signal = Signal(
         post_id=post.id,
         username=post.username,
@@ -38,6 +43,7 @@ async def _seed_actionable_signal(store: Store) -> tuple[int, Signal]:
         score=82,
         reason='trade_signal: bearish',
         analysis=analysis,
+        evidence=evidence,
         created_at=now,
     )
     signal_id = await store.save_signal(signal)
@@ -119,6 +125,25 @@ async def test_image_execution_policy_records_terminal_research_only_reason(tmp_
     assert decision.terminal is True
     row = (await store.analytics(window_hours=24))['recent_outcomes'][0]
     assert row['execution_status'] == 'research_only'
+    assert 'image-derived execution remains disabled' in row['execution_reason']
+
+
+@pytest.mark.asyncio
+async def test_legacy_eligible_image_signal_recovers_missing_execution_block(tmp_path):
+    store = Store(str(tmp_path / 'legacy-image.db'))
+    await store.init()
+    signal_id, signal = await _seed_actionable_signal(store, with_image=True)
+    await store.save_signal_decision(
+        signal_id,
+        signal.evidence.model_dump(mode='json'),
+        {'symbol': signal.symbol, 'mark_price': .3774},
+        {'execution_ok': True, 'viability_score': 84.0},
+    )
+
+    row = (await store.analytics(window_hours=24))['recent_outcomes'][0]
+    assert row['execution_status'] == 'research_only'
+    assert row['execution_stage'] == 'execution_policy'
+    assert row['execution_details']['recovered_from_legacy_decision'] is True
     assert 'image-derived execution remains disabled' in row['execution_reason']
 
 
