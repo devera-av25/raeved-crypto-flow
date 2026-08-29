@@ -82,6 +82,17 @@ class Settings(BaseSettings):
     # This path never calls a Freqtrade mutation endpoint.
     freqtrade_shadow_duplicate_research_enabled: bool = True
 
+    # Phase-6 prospective validation. This does not authorize or submit trades;
+    # it freezes a separate V2 cohort beside V1. The rule thresholds themselves
+    # are intentionally code-versioned in prospective_v2.py so they cannot drift
+    # through runtime tuning during the validation window.
+    freqtrade_v2_research_enabled: bool = True
+    freqtrade_v2_research_universe: str = (
+        'BTCUSDT,ETHUSDT,SOLUSDT,BNBUSDT,XRPUSDT,DOGEUSDT,ADAUSDT,LINKUSDT,'
+        'AVAXUSDT,SUIUSDT,LTCUSDT,BCHUSDT,DOTUSDT,TRXUSDT,UNIUSDT,NEARUSDT,'
+        'APTUSDT,ETCUSDT,FILUSDT,ATOMUSDT,AAVEUSDT,ARBUSDT,OPUSDT,INJUSDT'
+    )
+
     entry_max_deviation_pct: float = 0.03
 
     binance_futures_ws_base: str = 'wss://fstream.binance.com/ws'
@@ -105,6 +116,22 @@ class Settings(BaseSettings):
     @property
     def symbols(self) -> list[str]:
         return [x.strip().lower() for x in self.market_symbols.split(',') if x.strip()]
+
+    @property
+    def freqtrade_v2_universe_symbols(self) -> list[str]:
+        result: list[str] = []
+        seen: set[str] = set()
+        for value in self.freqtrade_v2_research_universe.replace('\n', ',').split(','):
+            symbol = ''.join(char for char in str(value or '').upper() if char.isalnum())
+            if not symbol:
+                continue
+            if not symbol.endswith('USDT'):
+                symbol = f'{symbol}USDT'
+            if symbol in seen:
+                continue
+            seen.add(symbol)
+            result.append(symbol)
+        return result
 
     @property
     def contract_alias_map(self) -> dict[str, str]:
