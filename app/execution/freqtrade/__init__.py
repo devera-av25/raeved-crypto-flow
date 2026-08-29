@@ -74,6 +74,7 @@ __all__ = [
 def _install_dashboard_extension() -> None:
     try:
         from ... import viability_ui as viability_module
+        from ...execution_diagnostics_ui import execution_diagnostics_ui_injection
         from ...freqtrade_ui import freqtrade_ui_injection
     except Exception:
         return
@@ -82,7 +83,7 @@ def _install_dashboard_extension() -> None:
         return
 
     def combined_injection() -> str:
-        return original() + freqtrade_ui_injection()
+        return original() + execution_diagnostics_ui_injection() + freqtrade_ui_injection()
 
     combined_injection._raeved_freqtrade_extended = True  # type: ignore[attr-defined]
     viability_module.viability_ui_injection = combined_injection
