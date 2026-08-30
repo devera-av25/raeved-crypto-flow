@@ -1,3 +1,5 @@
+import asyncio
+
 from ...config import get_settings
 from .assessment import assess_frame
 from .client import FreqtradeClient, FreqtradeClientError
@@ -28,6 +30,13 @@ class FreqtradeObservationService(_ObservationService):
         self.v2_research = None
         self._dryrun_intents = []
         self._open_trade_intents = []
+        self._v2_collector = {
+            'mode': 'fresh_read_only',
+            'pairs_attempted': 0,
+            'pairs_succeeded': 0,
+            'active_signals': 0,
+            'errors': [],
+        }
         self._v2_payload = {
             'enabled': False,
             'version': V2_RESEARCH_VERSION,
@@ -35,6 +44,7 @@ class FreqtradeObservationService(_ObservationService):
             'summary': {},
             'by_underlying_mode': [],
             'recent': [],
+            'collector': dict(self._v2_collector),
             'last_error': None,
         }
         if self.journal is not None:
@@ -72,16 +82,106 @@ class FreqtradeObservationService(_ObservationService):
                 concurrency=settings.freqtrade_poll_concurrency,
             )
 
+    async def _fresh_v2_opportunities(self) -> list[FreqtradeOpportunity]:
+        """Read fresh candles for V2 without changing the V1 opportunity/execution path.
+
+        V1 deliberately keeps the legacy ``super().poll_opportunities()`` behavior.
+        V2 gets an independent read-only scan so one failing pair cannot force the
+        prospective cohort to replay an old opportunity set forever.
+        """
+        if self.v2_research is None or not self.v2_research.enabled:
+            self._v2_collector = {
+                'mode': 'fresh_read_only',
+                'pairs_attempted': 0,
+                'pairs_succeeded': 0,
+                'active_signals': 0,
+                'errors': [],
+            }
+            return []
+
+        pairs = await self.client.whitelist()
+        if self.v2_research.universe:
+            allowed = self.v2_research.universe
+            filtered: list[str] = []
+            for pair in pairs:
+                try:
+                    if to_raeved_symbol(pair).upper() in allowed:
+                        filtered.append(pair)
+                except ValueError:
+                    continue
+            pairs = filtered
+
+        semaphore = asyncio.Semaphore(self.concurrency)
+
+        async def inspect(pair: str) -> tuple[FreqtradeOpportunity | None, str | None]:
+            async with semaphore:
+                try:
+                    symbol = to_raeved_symbol(pair)
+                except ValueError:
+                    return None, None
+                try:
+                    frame = await self.client.pair_candles(pair, self.timeframe, limit=2)
+                except FreqtradeClientError as exc:
+                    return None, f'{pair}: {exc}'
+
+                assessment = assess_frame(frame)
+                side = assessment.strategy_signal_side
+                if side not in {'LONG', 'SHORT'}:
+                    return None, None
+                candle_key = assessment.candle_at.isoformat() if assessment.candle_at else 'latest'
+                signal_class = assessment.signal_class or 'unknown'
+                return FreqtradeOpportunity(
+                    key=f'{pair}|{side}|{signal_class}|{candle_key}',
+                    pair=pair,
+                    symbol=symbol,
+                    side=side,
+                    signal_class=signal_class,
+                    strategy=assessment.strategy,
+                    timeframe=self.timeframe,
+                    candle_at=assessment.candle_at,
+                    close_price=assessment.close_price,
+                    technical_strength=assessment.technical_strength,
+                    indicators=dict(assessment.indicators),
+                    coordination_state='v2_observation_only',
+                    coordination_reason=(
+                        'Independent fresh read-only V2 collector; V1 execution '
+                        'coordination is intentionally not evaluated here.'
+                    ),
+                    execution_collision=False,
+                    execution_collision_reason=(
+                        'V2 is research-only and never submits an additional trade.'
+                    ),
+                    execution_state_verified=False,
+                    eligible_external=False,
+                ), None
+
+        results = await asyncio.gather(*(inspect(pair) for pair in pairs))
+        opportunities = [item for item, _ in results if item is not None]
+        errors = [error for _, error in results if error]
+        self._v2_collector = {
+            'mode': 'fresh_read_only',
+            'pairs_attempted': len(pairs),
+            'pairs_succeeded': len(pairs) - len(errors),
+            'active_signals': len(opportunities),
+            'errors': errors[:10],
+        }
+        return opportunities
+
     async def poll_opportunities(self):
+        # This value remains the exact V1 result and is still the only list fed
+        # into the dry-run executor below.
         opportunities = await super().poll_opportunities()
 
-        # Phase-6 V2 is intentionally captured before V1 authorization/execution
-        # changes intent state. It never mutates Freqtrade or the V1 state machine.
+        # V2 now performs an independent fresh, read-only candle scan. This fixes
+        # stale prospective progression without changing V1 authorization,
+        # execution, trade capacity, or the existing V2 rule / historical rows.
         if self.v2_research is not None:
             try:
-                await self.v2_research.capture(opportunities)
+                fresh_v2_opportunities = await self._fresh_v2_opportunities()
+                await self.v2_research.capture(fresh_v2_opportunities)
                 await self.v2_research.manage_open()
                 self._v2_payload = await self.v2_research.payload()
+                self._v2_payload['collector'] = dict(self._v2_collector)
             except Exception as exc:
                 self._v2_payload = {
                     'enabled': self.v2_research.enabled,
@@ -90,6 +190,7 @@ class FreqtradeObservationService(_ObservationService):
                     'summary': {},
                     'by_underlying_mode': [],
                     'recent': [],
+                    'collector': dict(self._v2_collector),
                     'last_error': f'Prospective V2 research failed: {exc}',
                 }
 
@@ -120,7 +221,9 @@ class FreqtradeObservationService(_ObservationService):
             # Refresh underlying native/shadow classification after V1 has had a
             # chance to authorize or shadow the same opportunity this tick.
             if self.v2_research is not None:
-                self._v2_payload = await self.v2_research.payload()
+                refreshed = await self.v2_research.payload()
+                refreshed['collector'] = dict(self._v2_collector)
+                self._v2_payload = refreshed
         return opportunities
 
     def payload(self) -> dict:
