@@ -1,0 +1,95 @@
+name: phase6-backtest
+
+on:
+  push:
+    branches:
+      - feat/paper-trading-mvp
+    paths:
+      - .github/workflows/phase6-backtest.yml
+  workflow_dispatch:
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      TIMERANGE: 20260301-20260829
+      DATA_DIR: /tmp/freqtrade-data
+      RESULTS_DIR: /tmp/phase6-results
+    steps:
+      - name: Checkout Raeved
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+
+      - name: Install Freqtrade 2026.7
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install 'freqtrade==2026.7'
+          freqtrade --version
+
+      - name: Prepare directories
+        run: |
+          mkdir -p "$DATA_DIR" "$RESULTS_DIR/freqtrade-fast" "$RESULTS_DIR/selective"
+          df -h
+
+      - name: Download Binance USD-M history
+        run: |
+          set -o pipefail
+          time freqtrade download-data \
+            --config "$GITHUB_WORKSPACE/freqtrade_companion/user_data/config.dryrun.json" \
+            --datadir "$DATA_DIR" \
+            --timerange "$TIMERANGE" \
+            --timeframes 1m 5m 15m 1h \
+            2>&1 | tee "$RESULTS_DIR/download.log"
+
+      - name: Freqtrade fast 5m screening
+        run: |
+          set -o pipefail
+          time freqtrade backtesting \
+            --config "$GITHUB_WORKSPACE/freqtrade_companion/user_data/config.dryrun.json" \
+            --strategy-path "$GITHUB_WORKSPACE/freqtrade_companion/user_data/strategies" \
+            --datadir "$DATA_DIR" \
+            --timerange "$TIMERANGE" \
+            --timeframe 5m \
+            --fee 0.001 \
+            --cache none \
+            --export signals \
+            --export-filename "$RESULTS_DIR/freqtrade-fast/fast.json" \
+            --strategy-list \
+              RaevedTechnicalBacktestV1 \
+              RaevedTechnicalBacktestV2 \
+              RaevedTechnicalBacktestV2M15 \
+              RaevedTechnicalBacktestV2M15H1 \
+            --enable-position-stacking \
+            --max-open-trades 5000 \
+            2>&1 | tee "$RESULTS_DIR/freqtrade-fast/console.log"
+
+      - name: Selective 1m detail research
+        run: |
+          set -o pipefail
+          time python "$GITHUB_WORKSPACE/freqtrade_companion/selective_detail_backtest.py" \
+            --timerange "$TIMERANGE" \
+            --config "$GITHUB_WORKSPACE/freqtrade_companion/user_data/config.dryrun.json" \
+            --strategy-path "$GITHUB_WORKSPACE/freqtrade_companion/user_data/strategies" \
+            --data-dir "$DATA_DIR" \
+            --output-dir "$RESULTS_DIR/selective" \
+            2>&1 | tee "$RESULTS_DIR/selective/console.log"
+
+      - name: Show result inventory
+        if: always()
+        run: |
+          find "$RESULTS_DIR" -maxdepth 3 -type f -print -exec du -h {} \; || true
+
+      - name: Upload Phase 6 results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase6-backtest-${{ github.run_id }}
+          path: /tmp/phase6-results
+          if-no-files-found: warn
+          retention-days: 7
