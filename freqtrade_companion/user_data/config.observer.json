@@ -60,8 +60,8 @@
     "listen_port": 8080,
     "verbosity": "error",
     "enable_openapi": false,
-    "jwt_secret_key": "overridden-by-environment",
-    "ws_token": "overridden-by-environment",
+    "jwt_secret_key": "overridden-by-environment-use-real-secret-here",
+    "ws_token": "overridden-by-environment-use-real-token-here",
     "CORS_origins": [],
     "username": "overridden-by-environment",
     "password": "overridden-by-environment"
