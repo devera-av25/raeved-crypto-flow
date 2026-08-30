@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 *.pyc
 data/*.db
+freqtrade_companion/backtest_results/
 .DS_Store
 raeved.local.pem
 raeved.local-key.pem
