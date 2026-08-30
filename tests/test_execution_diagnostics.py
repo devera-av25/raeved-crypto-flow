@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -129,7 +130,14 @@ async def test_image_execution_policy_records_terminal_research_only_reason(tmp_
 
 
 @pytest.mark.asyncio
-async def test_legacy_eligible_image_signal_recovers_missing_execution_block(tmp_path):
+async def test_legacy_eligible_image_signal_recovers_missing_execution_block(tmp_path, monkeypatch):
+    # This test validates legacy recovery specifically when image execution is
+    # disabled. Do not let a developer's local .env change that test premise.
+    monkeypatch.setattr(
+        'app.config.get_settings',
+        lambda: SimpleNamespace(image_execution_enabled=False),
+    )
+
     store = Store(str(tmp_path / 'legacy-image.db'))
     await store.init()
     signal_id, signal = await _seed_actionable_signal(store, with_image=True)
