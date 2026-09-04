@@ -34,7 +34,7 @@ def _decode(value, default):
 
 
 class Store:
-    """SQLite persistence for Threads signals, manual journal state and research outcomes."""
+    """SQLite persistence for Threads signals, manual journal state and outcomes."""
 
     def __init__(self, path: str):
         self.path = path
@@ -45,6 +45,7 @@ class Store:
         await db.execute('PRAGMA journal_mode=WAL')
         await db.execute('PRAGMA synchronous=NORMAL')
         await db.execute('PRAGMA busy_timeout=15000')
+        await db.execute('PRAGMA foreign_keys=ON')
         return db
 
     async def init(self) -> None:
@@ -70,7 +71,8 @@ class Store:
                     analysis_json TEXT NOT NULL,
                     image_evidence_json TEXT NOT NULL DEFAULT '[]',
                     accepted_as_signal INTEGER NOT NULL DEFAULT 0,
-                    analyzed_at TEXT NOT NULL
+                    analyzed_at TEXT NOT NULL,
+                    FOREIGN KEY(post_id) REFERENCES posts(id)
                 );
 
                 CREATE TABLE IF NOT EXISTS classified_signals (
@@ -102,7 +104,8 @@ class Store:
                     review_status TEXT NOT NULL DEFAULT 'unreviewed',
                     status_updated_at TEXT,
                     created_at TEXT NOT NULL,
-                    UNIQUE(post_id, symbol)
+                    UNIQUE(post_id, symbol),
+                    FOREIGN KEY(post_id) REFERENCES posts(id)
                 );
 
                 CREATE TABLE IF NOT EXISTS manual_trades (
@@ -116,7 +119,7 @@ class Store:
                     close_reason TEXT,
                     return_pct REAL,
                     updated_at TEXT NOT NULL,
-                    FOREIGN KEY(signal_id) REFERENCES classified_signals(id)
+                    FOREIGN KEY(signal_id) REFERENCES classified_signals(id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS signal_outcomes_v2 (
@@ -140,7 +143,8 @@ class Store:
                     price_30m REAL,
                     return_30m REAL,
                     directional_return_30m REAL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(signal_id) REFERENCES classified_signals(id) ON DELETE CASCADE
                 );
 
                 CREATE TABLE IF NOT EXISTS runtime_settings (
@@ -149,7 +153,7 @@ class Store:
                     updated_at TEXT NOT NULL
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_classified_created ON classified_signals(created_at);
+                CREATE INDEX IF NOT EXISTS idx_classified_created ON classified_signals(post_created_at);
                 CREATE INDEX IF NOT EXISTS idx_classified_class ON classified_signals(signal_class);
                 CREATE INDEX IF NOT EXISTS idx_classified_source ON classified_signals(username);
                 CREATE INDEX IF NOT EXISTS idx_classified_status ON classified_signals(review_status);
@@ -189,7 +193,6 @@ class Store:
         image_evidence: list,
         accepted_as_signal: bool,
     ) -> None:
-        now = _utcnow().isoformat()
         db = await self._connect()
         try:
             await db.execute(
@@ -206,7 +209,7 @@ class Store:
                     analysis.model_dump_json(),
                     _json([item.model_dump(mode='json') for item in image_evidence]),
                     int(accepted_as_signal),
-                    now,
+                    _utcnow().isoformat(),
                 ),
             )
             await db.commit()
@@ -229,7 +232,6 @@ class Store:
         baseline_price_at: datetime | None,
     ) -> int:
         plan = analysis.trade_plan
-        now = _utcnow().isoformat()
         db = await self._connect()
         try:
             await db.execute(
@@ -266,7 +268,7 @@ class Store:
                     source_time_price_method,
                     baseline_price,
                     baseline_price_at.isoformat() if baseline_price_at else None,
-                    now,
+                    _utcnow().isoformat(),
                 ),
             )
             row = await (await db.execute(
@@ -301,9 +303,8 @@ class Store:
         clauses: list[str] = []
         params: list = []
         if hours is not None and hours > 0:
-            cutoff = _utcnow() - timedelta(hours=hours)
             clauses.append('s.post_created_at >= ?')
-            params.append(cutoff.isoformat())
+            params.append((_utcnow() - timedelta(hours=hours)).isoformat())
         if signal_class:
             clauses.append('s.signal_class = ?')
             params.append(signal_class.upper())
@@ -441,6 +442,7 @@ class Store:
             )).fetchone()
             if not row:
                 return None
+
             now = _utcnow().isoformat()
             if state == 'open':
                 await db.execute(
@@ -448,17 +450,25 @@ class Store:
                        close_reason=NULL, return_pct=NULL, updated_at=? WHERE signal_id=?''',
                     (now, signal_id),
                 )
+            elif row['state'] == 'closed':
+                # Editing a close reason must not rewrite the historical close
+                # timestamp, Binance close price, or calculated return.
+                await db.execute(
+                    'UPDATE manual_trades SET close_reason=?, updated_at=? WHERE signal_id=?',
+                    (close_reason, now, signal_id),
+                )
             else:
                 open_price = row['open_price']
                 return_pct = None
-                if open_price and close_price and open_price > 0:
-                    raw = ((close_price / open_price) - 1.0) * 100.0
+                if open_price and close_price and float(open_price) > 0 and row['side'] in {'LONG', 'SHORT'}:
+                    raw = ((float(close_price) / float(open_price)) - 1.0) * 100.0
                     return_pct = raw if row['side'] == 'LONG' else -raw
                 await db.execute(
                     '''UPDATE manual_trades SET state='closed', closed_at=?, close_price=?,
                        close_reason=?, return_pct=?, updated_at=? WHERE signal_id=?''',
                     (now, close_price, close_reason, return_pct, now, signal_id),
                 )
+
             updated = await (await db.execute(
                 'SELECT * FROM manual_trades WHERE signal_id=?', (signal_id,)
             )).fetchone()
@@ -467,7 +477,14 @@ class Store:
         finally:
             await db.close()
 
-    async def create_outcome(self, signal_id: int, symbol: str, direction: str, baseline_price: float, baseline_at: datetime) -> None:
+    async def create_outcome(
+        self,
+        signal_id: int,
+        symbol: str,
+        direction: str,
+        baseline_price: float,
+        baseline_at: datetime,
+    ) -> None:
         db = await self._connect()
         try:
             await db.execute(
@@ -480,7 +497,14 @@ class Store:
         finally:
             await db.close()
 
-    async def update_outcome(self, signal_id: int, horizon: str, price: float, raw_return: float, directional_return: float) -> None:
+    async def update_outcome(
+        self,
+        signal_id: int,
+        horizon: str,
+        price: float,
+        raw_return: float,
+        directional_return: float,
+    ) -> None:
         columns = OUTCOME_COLUMNS.get(horizon)
         if not columns:
             raise ValueError(f'Unsupported outcome horizon: {horizon}')
@@ -488,7 +512,8 @@ class Store:
         db = await self._connect()
         try:
             await db.execute(
-                f'''UPDATE signal_outcomes_v2 SET {price_col}=?, {raw_col}=?, {directional_col}=?, updated_at=?
+                f'''UPDATE signal_outcomes_v2
+                    SET {price_col}=?, {raw_col}=?, {directional_col}=?, updated_at=?
                     WHERE signal_id=?''',
                 (price, raw_return, directional_return, _utcnow().isoformat(), signal_id),
             )
@@ -520,19 +545,36 @@ class Store:
                 await db.execute(
                     '''INSERT INTO runtime_settings (key, value_json, updated_at)
                        VALUES (?, ?, ?)
-                       ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at''',
+                       ON CONFLICT(key) DO UPDATE SET
+                         value_json=excluded.value_json,
+                         updated_at=excluded.updated_at''',
                     (key, _json(value), now),
                 )
             await db.commit()
         finally:
             await db.close()
 
-    async def statistics(self, hours: int | None = 720) -> dict:
-        cutoff_clause = ''
-        params: list = []
+    async def statistics(self, hours: int | None = 720, source: str | None = None) -> dict:
+        signal_clauses: list[str] = []
+        signal_params: list = []
         if hours is not None and hours > 0:
-            cutoff_clause = 'WHERE s.post_created_at >= ?'
-            params.append((_utcnow() - timedelta(hours=hours)).isoformat())
+            signal_clauses.append('s.post_created_at >= ?')
+            signal_params.append((_utcnow() - timedelta(hours=hours)).isoformat())
+        if source:
+            signal_clauses.append('LOWER(s.username) = LOWER(?)')
+            signal_params.append(source.lstrip('@'))
+        signal_where = f"WHERE {' AND '.join(signal_clauses)}" if signal_clauses else ''
+
+        trade_clauses: list[str] = []
+        trade_params: list = []
+        if hours is not None and hours > 0:
+            trade_clauses.append('t.traded_at >= ?')
+            trade_params.append((_utcnow() - timedelta(hours=hours)).isoformat())
+        if source:
+            trade_clauses.append('LOWER(s.username) = LOWER(?)')
+            trade_params.append(source.lstrip('@'))
+        trade_where = f"WHERE {' AND '.join(trade_clauses)}" if trade_clauses else ''
+
         db = await self._connect()
         try:
             class_rows = await (await db.execute(
@@ -540,27 +582,25 @@ class Store:
                            SUM(CASE WHEN s.review_status='traded' THEN 1 ELSE 0 END) AS traded,
                            SUM(CASE WHEN s.review_status='ignored' THEN 1 ELSE 0 END) AS ignored,
                            SUM(CASE WHEN s.review_status='unreviewed' THEN 1 ELSE 0 END) AS unreviewed
-                    FROM classified_signals s {cutoff_clause}
-                    GROUP BY s.signal_class ORDER BY s.signal_class''',
-                params,
+                    FROM classified_signals s
+                    {signal_where}
+                    GROUP BY s.signal_class
+                    ORDER BY s.signal_class''',
+                signal_params,
             )).fetchall()
 
-            trade_where = ''
-            trade_params: list = []
-            if hours is not None and hours > 0:
-                trade_where = 'WHERE t.traded_at >= ?'
-                trade_params.append((_utcnow() - timedelta(hours=hours)).isoformat())
             trade_row = await (await db.execute(
                 f'''SELECT COUNT(*) AS total,
                            SUM(CASE WHEN t.state='open' THEN 1 ELSE 0 END) AS open,
                            SUM(CASE WHEN t.state='closed' THEN 1 ELSE 0 END) AS closed,
                            SUM(CASE WHEN t.state='closed' AND t.return_pct > 0 THEN 1 ELSE 0 END) AS wins,
                            AVG(CASE WHEN t.state='closed' THEN t.return_pct END) AS avg_return
-                    FROM manual_trades t {trade_where}''',
+                    FROM manual_trades t
+                    JOIN classified_signals s ON s.id=t.signal_id
+                    {trade_where}''',
                 trade_params,
             )).fetchone()
 
-            source_where = cutoff_clause
             source_rows = await (await db.execute(
                 f'''SELECT s.username, COUNT(*) AS signals,
                            SUM(CASE WHEN s.review_status='traded' THEN 1 ELSE 0 END) AS traded,
@@ -569,9 +609,10 @@ class Store:
                            AVG(o.directional_return_30m) AS avg_30m
                     FROM classified_signals s
                     LEFT JOIN signal_outcomes_v2 o ON o.signal_id=s.id
-                    {source_where}
-                    GROUP BY s.username ORDER BY signals DESC''',
-                params,
+                    {signal_where}
+                    GROUP BY s.username
+                    ORDER BY signals DESC''',
+                signal_params,
             )).fetchall()
 
             horizon_rows = await (await db.execute(
@@ -582,16 +623,21 @@ class Store:
                            AVG(o.directional_return_30m) AS avg_30m
                     FROM classified_signals s
                     LEFT JOIN signal_outcomes_v2 o ON o.signal_id=s.id
-                    {cutoff_clause}
-                    GROUP BY s.signal_class ORDER BY s.signal_class''',
-                params,
+                    {signal_where}
+                    GROUP BY s.signal_class
+                    ORDER BY s.signal_class''',
+                signal_params,
             )).fetchall()
 
+            reason_clauses = list(trade_clauses) + ["t.state='closed'"]
+            reason_where = 'WHERE ' + ' AND '.join(reason_clauses)
             close_reason_rows = await (await db.execute(
-                f'''SELECT close_reason, COUNT(*) AS total, AVG(return_pct) AS avg_return
+                f'''SELECT t.close_reason, COUNT(*) AS total, AVG(t.return_pct) AS avg_return
                     FROM manual_trades t
-                    {trade_where + (' AND ' if trade_where else ' WHERE ') + "t.state='closed'"}
-                    GROUP BY close_reason ORDER BY total DESC''',
+                    JOIN classified_signals s ON s.id=t.signal_id
+                    {reason_where}
+                    GROUP BY t.close_reason
+                    ORDER BY total DESC''',
                 trade_params,
             )).fetchall()
 
