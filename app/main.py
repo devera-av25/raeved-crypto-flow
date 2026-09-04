@@ -114,7 +114,7 @@ def _post_is_fresh(post: SocialPost) -> bool:
 
 
 async def process_post(post: SocialPost) -> None:
-    """Ingest one Threads post; attached screenshots remain evidence on that post."""
+    """Ingest one Threads post; its text and attached screenshots form one evidence unit."""
 
     if not _post_is_fresh(post):
         return
@@ -303,12 +303,20 @@ async def trades_api(
 async def update_trade(signal_id: int, body: ManualTradeUpdate) -> dict:
     if body.state == 'closed' and not body.close_reason:
         raise HTTPException(400, 'close_reason is required when closing a trade')
-    snapshot = await market.ensure_price((await store.get_signal(signal_id) or {}).get('symbol', ''))
+
+    signal = await store.get_signal(signal_id)
+    if not signal:
+        raise HTTPException(404, 'signal not found')
+
+    snapshot = None
+    if body.state == 'closed':
+        snapshot = await market.ensure_price(signal['symbol'])
+
     result = await store.update_manual_trade(
         signal_id,
         state=body.state,
         close_reason=body.close_reason if body.state == 'closed' else None,
-        close_price=snapshot.price if snapshot and body.state == 'closed' else None,
+        close_price=snapshot.price if snapshot else None,
     )
     if result is None:
         raise HTTPException(404, 'manual trade not found')
@@ -316,8 +324,11 @@ async def update_trade(signal_id: int, body: ManualTradeUpdate) -> dict:
 
 
 @app.get('/api/statistics')
-async def statistics_api(hours: int = Query(default=720, ge=0, le=24 * 3650)) -> dict:
-    return await store.statistics(None if hours == 0 else hours)
+async def statistics_api(
+    hours: int = Query(default=720, ge=0, le=24 * 3650),
+    source: str | None = None,
+) -> dict:
+    return await store.statistics(None if hours == 0 else hours, source=source)
 
 
 @app.get('/api/settings')
