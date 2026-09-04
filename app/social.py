@@ -11,7 +11,9 @@ from .models import SocialPost
 
 log = logging.getLogger(__name__)
 
-THREAD_FIELDS = 'id,username,text,timestamp,permalink,media_type,is_quote_post'
+THREAD_FIELDS = (
+    'id,username,text,timestamp,permalink,media_type,media_url,thumbnail_url,children,is_quote_post'
+)
 
 
 async def _poll_watchlist_once(
@@ -21,11 +23,6 @@ async def _poll_watchlist_once(
     on_post: Callable[[SocialPost], Awaitable[None]],
     error_message: str,
 ) -> None:
-    """Fetch profiles concurrently, then process the resulting posts oldest-first.
-
-    The semaphore applies to profile retrieval only. Processing stays ordered and
-    serial so a large watchlist cannot create an uncontrolled LLM request burst.
-    """
     semaphore = asyncio.Semaphore(max(1, min(int(concurrency), 12)))
 
     async def fetch_one(username: str) -> list[SocialPost]:
@@ -39,8 +36,6 @@ async def _poll_watchlist_once(
             return []
 
     batches = await asyncio.gather(*(fetch_one(username) for username in list(watchlist)))
-    # Each provider returns newest-first. A global sort also gives posts from
-    # different accounts a deterministic chronological order.
     posts = sorted(
         (post for batch in batches for post in batch),
         key=lambda post: (post.created_at, post.id),
@@ -51,17 +46,36 @@ async def _poll_watchlist_once(
         except asyncio.CancelledError:
             raise
         except Exception:
-            # A malformed post or a transient database/AI failure must not
-            # stop the remaining accounts from being processed this cycle.
             log.exception('Threads post processing failed for post %s from @%s', post.id, post.username)
 
 
-class ThreadsOfficialProvider:
-    """Poll public Threads profiles through Meta's official Threads API.
+def _media_urls(item: dict) -> list[str]:
+    """Normalize media URLs while keeping them attached to their originating Threads post."""
 
-    Authentication is sent in the Authorization header so access tokens never
-    appear in request URLs or ordinary HTTP client logs.
-    """
+    result: list[str] = []
+
+    def add(value) -> None:
+        text = str(value or '').strip()
+        if text.startswith('https://') and text not in result:
+            result.append(text)
+
+    add(item.get('media_url'))
+    for value in item.get('media_urls', []) if isinstance(item.get('media_urls'), list) else []:
+        add(value)
+
+    children = item.get('children')
+    if isinstance(children, dict):
+        children = children.get('data', [])
+    if isinstance(children, list):
+        for child in children:
+            if isinstance(child, dict):
+                add(child.get('media_url'))
+                add(child.get('thumbnail_url'))
+    return result
+
+
+class ThreadsOfficialProvider:
+    """Poll public Threads profiles through Meta's official Threads API."""
 
     name = 'meta-official-api'
 
@@ -80,11 +94,7 @@ class ThreadsOfficialProvider:
         self.poll_concurrency = max(1, min(int(poll_concurrency), 12))
         self.max_post_age_seconds = max(0, int(max_post_age_seconds))
         headers = {'Authorization': f'Bearer {self.access_token}'} if self.access_token else {}
-        self.client = httpx.AsyncClient(
-            base_url=api_base.rstrip('/'),
-            timeout=15.0,
-            headers=headers,
-        )
+        self.client = httpx.AsyncClient(base_url=api_base.rstrip('/'), timeout=15.0, headers=headers)
         self.last_error: str | None = None
 
     @property
@@ -97,46 +107,36 @@ class ThreadsOfficialProvider:
     async def fetch_recent(self, username: str) -> list[SocialPost]:
         if not self.access_token:
             return []
-
         response = await self.client.get(
             '/profile_posts',
-            params={
-                'username': username,
-                'fields': THREAD_FIELDS,
-                'limit': 10,
-            },
+            params={'username': username, 'fields': THREAD_FIELDS, 'limit': 10},
         )
         if response.is_error:
             body = response.text[:800].replace('\n', ' ')
             self.last_error = f'HTTP {response.status_code}: {body}'
-            log.error('Threads API error for @%s: %s', username, self.last_error)
             response.raise_for_status()
 
         self.last_error = None
         payload = response.json()
         now = datetime.now(timezone.utc)
         max_age = timedelta(seconds=self.max_post_age_seconds)
-
         result: list[SocialPost] = []
         for item in payload.get('data', []):
             post_id = str(item.get('id', '')).strip()
             if not post_id:
                 continue
-
             created = _parse_timestamp(item.get('timestamp'))
             if self.max_post_age_seconds and now - created > max_age:
                 continue
-            result.append(
-                SocialPost(
-                    id=post_id,
-                    username=item.get('username') or username,
-                    text=item.get('text') or '',
-                    created_at=created,
-                    url=item.get('permalink') or f'https://www.threads.com/@{username}',
-                    media_type=item.get('media_type'),
-                    media_urls=[str(value) for value in item.get('media_urls', []) if str(value).startswith('https://')],
-                )
-            )
+            result.append(SocialPost(
+                id=post_id,
+                username=item.get('username') or username,
+                text=item.get('text') or '',
+                created_at=created,
+                url=item.get('permalink') or f'https://www.threads.com/@{username}',
+                media_type=item.get('media_type'),
+                media_urls=_media_urls(item),
+            ))
         return result
 
     async def run(self, on_post: Callable[[SocialPost], Awaitable[None]]) -> None:
@@ -146,7 +146,6 @@ class ThreadsOfficialProvider:
         if not self.watchlist:
             log.warning('THREADS_WATCHLIST is empty; Threads ingestion is disabled')
             return
-
         while True:
             await self.poll_once(on_post)
             await asyncio.sleep(self.poll_seconds)
@@ -162,11 +161,7 @@ class ThreadsOfficialProvider:
 
 
 class ThreadsCliProvider:
-    """Read recent public Threads posts through tamnd/threads-cli.
-
-    The CLI uses Threads' anonymous public crawler surface, so this provider
-    does not need a Meta access token. Only public content is available.
-    """
+    """Read recent public Threads posts through tamnd/threads-cli."""
 
     name = 'threads-cli-anonymous'
 
@@ -202,18 +197,12 @@ class ThreadsCliProvider:
 
         process = await asyncio.create_subprocess_exec(
             executable,
-            'profile',
-            username,
-            '--posts',
-            '-n',
-            str(self.fetch_limit),
-            '-o',
-            'json',
-            '--no-cache',
+            'profile', username,
+            '--posts', '-n', str(self.fetch_limit),
+            '-o', 'json', '--no-cache',
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
         except TimeoutError:
@@ -246,43 +235,29 @@ class ThreadsCliProvider:
         if not isinstance(payload, list):
             self.last_error = f'threads-cli returned an unexpected payload for @{username}'
             raise RuntimeError(self.last_error)
-
         self.last_error = None
         return self._normalize_items(payload, username)
 
-    def _normalize_items(
-        self,
-        payload: list[dict],
-        username: str,
-        now: datetime | None = None,
-    ) -> list[SocialPost]:
+    def _normalize_items(self, payload: list[dict], username: str, now: datetime | None = None) -> list[SocialPost]:
         now = now or datetime.now(timezone.utc)
         max_age = timedelta(seconds=self.max_post_age_seconds)
         result: list[SocialPost] = []
-
         for item in payload:
             post_id = str(item.get('id', '')).strip()
             if not post_id:
                 continue
-
             created = _parse_timestamp(item.get('timestamp'))
             if self.max_post_age_seconds and now - created > max_age:
                 continue
-
-            result.append(
-                SocialPost(
-                    id=post_id,
-                    username=item.get('username') or username,
-                    text=item.get('text') or '',
-                    created_at=created,
-                    url=item.get('permalink') or f'https://www.threads.com/@{username}',
-                    media_type=item.get('media_type'),
-                    media_urls=[str(value) for value in item.get('media_urls', []) if str(value).startswith('https://')],
-                )
-            )
-
-        # Pinned posts can appear ahead of newer posts on the crawler surface.
-        # Sort by timestamp rather than trusting response order.
+            result.append(SocialPost(
+                id=post_id,
+                username=item.get('username') or username,
+                text=item.get('text') or '',
+                created_at=created,
+                url=item.get('permalink') or f'https://www.threads.com/@{username}',
+                media_type=item.get('media_type'),
+                media_urls=_media_urls(item),
+            ))
         result.sort(key=lambda post: post.created_at, reverse=True)
         return result
 
@@ -294,7 +269,6 @@ class ThreadsCliProvider:
             self.last_error = f'threads-cli executable not found: {self.cli_path}'
             log.error(self.last_error)
             return
-
         while True:
             await self.poll_once(on_post)
             await asyncio.sleep(self.poll_seconds)
@@ -318,5 +292,5 @@ def _parse_timestamp(value: str | None) -> datetime:
     except ValueError:
         return datetime.now(timezone.utc)
     if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
