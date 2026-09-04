@@ -101,6 +101,20 @@ class SignalEvidence(BaseModel):
     image: list[ImageEvidence] = Field(default_factory=list)
 
 
+class Signal(BaseModel):
+    """Lightweight interpreted signal used only for provenance/evidence helpers."""
+
+    post_id: str
+    username: str
+    symbol: str
+    side: Literal['LONG', 'SHORT', 'NONE']
+    score: float = 0
+    reason: str = ''
+    analysis: AIAnalysis
+    evidence: SignalEvidence = Field(default_factory=SignalEvidence)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
 class RuntimeSettingsUpdate(BaseModel):
     threads_poll_seconds: int | None = Field(default=None, ge=5, le=3600)
     threads_poll_concurrency: int | None = Field(default=None, ge=1, le=12)
