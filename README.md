@@ -1,454 +1,242 @@
-# Raeved Crypto Flow
+# Raeved Signal Intelligence
 
-AI-assisted **crypto futures** social-signal research, decision, and paper-trading platform with optional read-only Freqtrade technical cross-validation.
+Raeved is a read-only crypto futures signal intelligence and manual trade-journal application.
 
-## Current scope
+It watches selected public Threads accounts, treats each Threads post and its attached screenshots/images as one evidence unit, uses Gemini to extract visible screenshot facts, uses DeepSeek to interpret the combined source evidence, classifies fresh signals by source-provided completeness, enriches them with read-only Binance USD-M market data, and presents them in a dashboard.
 
-Raeved is deliberately **Binance USD-M Futures research/paper only**. It consumes public Threads posts and public Binance futures market data, extracts and grounds directional trade information, measures what futures prices do after signals, and simulates signal-isolated LONG/SHORT positions with virtual USDT.
+**Raeved does not submit trades.** Marking a signal as `Traded` only creates a manual journal record.
 
-The repository now also contains a companion Freqtrade observer. When enabled, Raeved can:
-
-- ask a running Freqtrade strategy for a technical second opinion on a Raeved Entry/TP/SL plan;
-- classify the answer as `confirm`, `neutral`, `conflict`, `adjust`, or `unavailable`;
-- record an ATR-based wider-stop proposal when the Raeved stop appears technically too tight;
-- observe independent Freqtrade `enter_long` / `enter_short` opportunities;
-- preserve the rule that a Freqtrade opportunity remains eligible when Raeved has no equivalent open position.
-
-There is still:
-
-- no authenticated Binance trading client in Raeved;
-- no live-order path;
-- no Freqtrade order-submission method in Raeved;
-- no automatic application of Freqtrade Entry/SL proposals;
-- no automatic use of source-advertised leverage.
-
-## Research and decision pipeline
-
-1. Poll selected public Threads profiles through `tamnd/threads-cli` or the official Threads API.
-2. Keep newly discovered posts inside `THREADS_MAX_POST_AGE_SECONDS`, sort by timestamp, and deduplicate by Threads post ID.
-3. Send candidate posts to DeepSeek for structured futures-signal interpretation.
-4. Optionally extract explicit visible trade facts from attached images with Gemini. Image-derived evidence remains research-only unless explicitly enabled for paper execution.
-5. Ground AI-returned assets and plan facts against source evidence.
-6. Normalize source tickers into canonical `<ASSET>USDT` symbols and apply only explicit operator-reviewed contract aliases.
-7. Classify fresh/current opportunities separately from lifecycle updates, historical results, questions, and promotional content.
-8. Resolve candidate assets against **Binance USD-M Futures**, never Binance Spot.
-9. Capture source-time/reference prices and public mark-price history.
-10. Build a source reference plan and a current adaptive Raeved Entry/TP/SL plan.
-11. Compute independent source quality and market viability rather than blending them into one opaque score.
-12. Record RSI(14), MACD(12,26,9), 1h trend, and 4h trend as Raeved research context.
-13. Freeze a final execution plan at the expected paper fill and require minimum weighted reward:risk.
-14. If the Freqtrade observer is configured, obtain and record a technical assessment of the plan.
-15. Pass approved decisions through `ExecutionPolicy -> ExecutionIntent -> ExecutionRouter`.
-16. Route the intent to the configured paper or shadow adapter.
-17. Independently observe Freqtrade-originated technical opportunities and classify their overlap with Raeved positions.
-18. Record signal outcomes, execution decisions, portfolio state, funding, exits, and analytics in SQLite.
-
-## Execution-domain boundary
-
-Raeved's final execution path is separated from signal interpretation:
+## Pipeline
 
 ```text
-Threads / source evidence
-        ↓
-DeepSeek + deterministic grounding
-        ↓
-source quality + Binance market viability
-        ↓
-adaptive Raeved plan
-        ↓
-frozen fill-anchored execution plan
-        ↓
-optional Freqtrade technical assessment
-        ↓
-ExecutionPolicy
-        ↓
-ExecutionIntent
-        ↓
-ExecutionRouter
-   ┌────┴─────┐
-   ↓          ↓
- paper      shadow
+Threads post
+  ├─ caption/text
+  └─ attached screenshots/images
+          ↓
+     Gemini Vision
+          ↓
+text + image evidence
+          ↓
+       DeepSeek
+          ↓
+deterministic grounding
+          ↓
+ Class A / B / C / D / E
+          ↓
+read-only Binance USD-M context
+          ↓
+        SQLite
+          ↓
+Dashboard / Manual Journal / Statistics
 ```
 
-`ExecutionIntent` supports `origin=raeved|freqtrade` so a future Freqtrade dry-run executor can use the same coordination/risk layer without making Threads/social evidence mandatory.
+## Signal classes
 
-## Read-only Freqtrade cross-validation
+Classification is deterministic and uses only facts supplied by the Threads post, including facts visibly extracted from screenshots attached to that same post. Binance prices never fill missing source fields and never change a class.
 
-The current Freqtrade phase is deliberately observational.
+| Class | Definition |
+| --- | --- |
+| A | Exact/discrete Entry + TP + SL are all present. Discrete entry ladders are also Class A. |
+| B | Continuous entry range/zone + TP + SL are all present. |
+| C | Exactly one of Entry, TP or SL is missing. |
+| D | Two or more of Entry, TP or SL are missing, unless the post qualifies as Class E. |
+| E | Explicit market-now instruction with no numeric Entry/TP/SL values. |
 
-Raeved's client exposes only read operations for:
-
-- health/config state;
-- current whitelist;
-- analyzed `pair_candles` data.
-
-There is **no** `/forceenter`, `/forceexit`, or other order method in the Raeved Freqtrade client.
-
-### Raeved-originated plan
+Examples:
 
 ```text
-Raeved LONG/SHORT plan
-        ↓
-Freqtrade analyzed candle
-        ↓
-active enter_long / enter_short
-+ EMA / MACD / RSI / ATR context
-        ↓
-confirm / neutral / conflict / adjust / unavailable
+LONG BTC
+Entry: 112500
+TP: 116000
+SL: 110000
+→ Class A
 ```
-
-Default behavior is observation only:
 
 ```text
-FREQTRADE_CONFLICT_GATE_ENABLED=false
+ETH SHORT
+Entry zone: 4420-4450
+TP: 4250
+SL: 4510
+→ Class B
 ```
-
-With this default, even a `conflict` is recorded but does not veto the Raeved paper/shadow entry. If explicitly enabled, only a direct `conflict` can veto; `neutral` and `unavailable` never become artificial negative evidence.
-
-An `adjust` result may include a proposed Entry or SL. In this phase that geometry is **not automatically applied**. This preserves the original Raeved plan so the proposal can be evaluated before technical adjustment receives execution authority.
-
-### Freqtrade-originated opportunity
-
-The observer continuously reads active Freqtrade strategy entries and applies Raeved's position-overlap rule:
 
 ```text
-Freqtrade opportunity + no Raeved position for contract + side
-→ eligible_external=true
-
-Freqtrade opportunity + equivalent Raeved same-side position
-→ coordinate; do not blindly double exposure
-
-Freqtrade opportunity + opposing Raeved position
-→ explicit conflict/reversal state
-
-Freqtrade opportunity + mixed Raeved LONG/SHORT research exposure
-→ conflict state
+LONG BTC NOW
+→ Class E
 ```
 
-**No Threads signal is required for a Freqtrade-originated opportunity.** Absence of an equivalent Raeved position is not a veto.
+## Threads screenshots
 
-Read current observer state at:
+Screenshots are not a separate social source. They remain attached to their originating Threads post.
 
-```text
-GET /api/freqtrade
-```
+For example, a caption containing only `BTC setup below` can still become a complete signal when an attached screenshot visibly contains the side, entry, target and stop. Gemini extracts visible facts only; DeepSeek receives both the caption and that structured image evidence.
 
-`/health` also reports observer configuration, errors, active technical-opportunity count, and independently eligible count.
+## Dashboard
 
-## Bundled Freqtrade companion
+The dashboard includes:
 
-A reproducible observer lives under:
+- All Signals
+- Class A
+- Class B
+- Class C
+- Class D
+- Class E
+- Traded
+- Statistics
+- Settings
 
-```text
-freqtrade_companion/
-```
+Every signal row has a manual review status:
 
-It includes:
+- `Unreviewed`
+- `Traded`
+- `Ignored`
 
-- `docker-compose.yml` using `freqtradeorg/freqtrade:stable`;
-- a Binance USD-M isolated-futures dry-run config;
-- `RaevedTechnicalObserver.py`;
-- localhost-only port mapping `127.0.0.1:8080:8080`;
-- environment-provided REST credentials;
-- `force_entry_enable=false`;
-- `RAEVED_FREQTRADE_OBSERVATION_ONLY=true`.
+Selecting `Traded` creates a manual journal record and captures the current Binance USD-M mark price when available. It never sends an order.
 
-The strategy emits normal Freqtrade `enter_long` / `enter_short` signals plus technical columns, but its `confirm_trade_entry()` rejects all orders by default. This gives two safeguards in the current phase: Freqtrade is dry-run **and** strategy entries are vetoed.
+## Manual trade journal
 
-See `freqtrade_companion/README.md` for setup.
+The Traded tab tracks signals that the operator chose to trade outside Raeved.
 
-## Binance USD-M Futures market data
+Journal state:
 
-The Raeved market layer intentionally uses public/read-only futures endpoints:
+- `Open`
+- `Closed`
 
-```text
-REST:      https://fapi.binance.com
-WebSocket: wss://fstream.binance.com/ws
-```
+Closing a journal entry records the current Binance mark price when available and requires a close reason:
 
-Dynamic contract discovery uses:
+- `TP`
+- `SL`
+- `Manual - Time`
+- `Manual - Risk`
+- `Manual - Signal Invalidated`
+- `Manual - Non-specified`
+- `Manual - Other`
 
-```text
-/fapi/v1/premiumIndex?symbol=<ASSET>USDT
-```
+Direction-adjusted percentage return is calculated from the Binance mark price captured when the signal was marked Traded to the Binance mark price captured when it was marked Closed. Editing the close reason later does not rewrite the original close time, close price or return.
 
-Configured `MARKET_SYMBOLS` are only always-on feeds. AI-grounded USD-M contracts can be discovered dynamically.
+## Statistics
 
-Historical source-time references prefer the closest aggregate trade at or before the Threads timestamp, with the containing one-minute mark-price open as a conservative no-lookahead fallback.
+Raeved deliberately separates source-signal research from the operator's manual trade results.
 
-Recent mark-price klines are also used for path reconstruction, adaptive planning, and indicator research.
+### Signal research
 
-## Signal-isolated paper account
+For every Binance-supported captured signal, Raeved can record direction-adjusted market movement after detection at:
 
-`open_lots` is the authoritative paper-account state.
+- 30 seconds
+- 1 minute
+- 5 minutes
+- 15 minutes
+- 30 minutes
 
-Every executed social signal remains its own trade with its own:
+This allows comparisons by signal class and Threads source without bias from which signals the operator chose to trade.
 
-- side;
-- fill;
-- remaining quantity;
-- source attribution;
-- immutable execution plan;
-- TP progression;
-- stop;
-- approximate liquidation level.
+### Manual journal statistics
 
-Multiple same-direction trades may coexist, and **LONG and SHORT research lots for the same symbol may coexist simultaneously**. Net `positions` and `avg_costs` are reporting summaries only; risk, P&L, margin, and exits are calculated from the independent lots.
+The dashboard reports metrics such as:
 
-This is intentional. The paper engine measures signal/source alpha independently even when a future executable Freqtrade portfolio cannot represent every simultaneous signal independently.
+- total traded
+- open and closed trades
+- winning closed trades
+- win rate
+- average return
+- close-reason distribution
+- per-class counts
+- source-level signal counts and short-horizon market reaction
 
-### Margin and leverage
+## Threads post age
 
-Virtual account equity is:
-
-```text
-wallet cash + unrealized futures P&L
-```
-
-`MAX_POSITION_PCT` limits margin allocation per signal and `MAX_ASSET_EXPOSURE_PCT` limits gross per-contract margin exposure. Opposite research lots do not net away their risk capacity.
-
-Source leverage such as `25x` or `50x` is metadata only. Raeved uses locally configured `PAPER_LEVERAGE`.
+`THREADS_MAX_POST_AGE_SECONDS` controls the oldest newly discovered Threads post that Raeved will accept.
 
 Default:
 
-```text
-PAPER_LEVERAGE=1
-```
-
-### Fees, slippage, funding, and liquidation
-
-Paper fills apply configurable fees and slippage.
-
-Published Binance funding settlements are applied once per eligible open lot. Positive funding charges LONG lots and credits SHORT lots; negative funding does the inverse.
-
-Raeved records a **simplified isolated-margin liquidation approximation** using a configurable maintenance-margin rate. It is intentionally not represented as Binance's exact bracketed liquidation calculation.
-
-## TP/SL management
-
-Each paper lot owns its own frozen execution plan.
-
-- Stop loss closes only that lot's remainder.
-- Liquidation approximation closes only that lot's remainder.
-- Multiple targets scale out equally.
-- The final target closes the remaining quantity.
-- Stop/liquidation fills may gap through the trigger and are modeled conservatively.
-
-## Freshness and explicit-entry watching
-
-Two related windows are used:
-
-```text
+```env
 THREADS_MAX_POST_AGE_SECONDS=3600
-ENTRY_WATCH_SECONDS=14400
 ```
 
-`THREADS_MAX_POST_AGE_SECONDS` is the normal ingestion and market-now freshness window.
+The dashboard Settings tab exposes this in minutes/hours. Changing it affects future ingestion only; it does not delete previously captured history.
 
-An explicit source entry/zone may remain watchable longer so Raeved can observe a genuine retest. After the normal post window expires, the candidate remains eligible only while:
-
-- it is still inside `ENTRY_WATCH_SECONDS`;
-- the source stop has not already been touched;
-- a source target has not already been hit;
-- current price is actually inside the authored entry zone.
-
-The dashboard/research enrichment uses the same explicit-entry-watch semantics as the live candidate evaluator.
-
-## Source and market scoring
-
-Raeved deliberately separates:
-
-```text
-SOURCE QUALITY
-How confidently and explicitly did Raeved understand the source?
-
-MARKET VIABILITY (Market-V)
-Is the opportunity still executable under current Binance conditions?
-```
-
-Raeved technical indicators are stored as context rather than hard gates. Freqtrade technical evidence is also kept as an independent dimension rather than being naively averaged with social/source score.
-
-## Outcome and latency analytics
-
-Each supported signal can be measured even when it never becomes a paper trade.
-
-Standard reaction windows:
-
-```text
-+30s
-+1m
-+5m
-+15m
-+30m
-```
-
-Returns are stored raw and direction-adjusted.
-
-Latency metadata includes:
-
-```text
-post timestamp -> detection
-detection / AI start -> AI completion
-post timestamp -> price ready
-source timestamp -> source-time reference
-```
-
-`signal_decisions` records source evidence, market features, indicator context, gate results, and—when enabled—the Freqtrade technical assessment.
-
-## Shadow mode
-
-`EXECUTION_MODE=shadow` runs the same final decision and frozen-plan construction but opens no paper lot.
-
-A shadow lifecycle records:
-
-- frozen entry;
-- targets;
-- stop;
-- planned weighted R:R;
-- first target time;
-- all-target completion;
-- stop resolution.
-
-The execution-router architecture is designed so paper, shadow, and later Freqtrade dry-run execution can remain separate analytical tracks.
-
-## Restart recovery and risk controls
-
-The complete paper-account state is persisted and restored on startup, including:
-
-- cash;
-- leverage;
-- independent open lots;
-- realized P&L;
-- funding P&L;
-- already-applied funding settlements.
-
-Trade fills, batches of exits, and funding updates are persisted atomically with the resulting account snapshot. If persistence fails after an in-memory mutation, the in-memory portfolio is restored.
-
-A daily-loss circuit breaker blocks new **capital-bearing paper entries** once current equity reaches the configured daily drawdown threshold. Shadow research is intentionally not blocked by account drawdown.
-
-Candidate restart reconstruction is not implemented yet: open paper positions survive restart, but unfilled active entry-watch candidates do not.
-
-## Image evidence
-
-When configured, Gemini may extract explicit visible facts from public Threads images:
-
-- visible text;
-- assets;
-- direction;
-- entries;
-- targets;
-- stop loss;
-- extraction confidence.
-
-Downloaded image bytes are hashed for evidence tracking. Image evidence is treated as untrusted extracted data, not instructions.
-
-Defaults:
-
-```text
-IMAGE_ANALYSIS_ENABLED=false
-IMAGE_EXECUTION_ENABLED=false
-```
+The dashboard time-window filter is separate. For example, Raeved can accept only posts discovered within 30 minutes while still displaying 30 days of stored history.
 
 ## Configuration
 
-Validated Raeved hot settings include the source/viability thresholds, Threads controls, aliases, paper allocation, fees/slippage/leverage, execution mode, and analytics cadence.
-
-Freqtrade observer settings are currently **restart-required** so credentials and network topology cannot be silently changed through the research dashboard.
-
-Root `.env` example:
-
-```text
-FREQTRADE_OBSERVATION_ENABLED=false
-FREQTRADE_API_BASE=http://127.0.0.1:8080/api/v1
-FREQTRADE_USERNAME=
-FREQTRADE_PASSWORD=
-FREQTRADE_TIMEFRAME=5m
-FREQTRADE_POLL_SECONDS=15
-FREQTRADE_POLL_CONCURRENCY=4
-FREQTRADE_MIN_STOP_ATR_MULTIPLE=1.0
-FREQTRADE_CONFLICT_GATE_ENABLED=false
-```
-
-Do **not** commit `.env`.
-
-## Local Raeved setup
+Copy the environment template:
 
 ```bash
-python3 -m venv .venv
+cp .env.example .env
+```
+
+Minimum configuration for the default Threads CLI path:
+
+```env
+DEEPSEEK_API_KEY=...
+GEMINI_API_KEY=...
+THREADS_WATCHLIST=trader_one,trader_two
+THREADS_PROVIDER=cli
+```
+
+The Docker image already builds and installs `tamnd/threads-cli` as `th`.
+
+For Meta's official Threads API instead:
+
+```env
+THREADS_PROVIDER=official
+THREADS_ACCESS_TOKEN=...
+```
+
+See `.env.example` for all supported settings.
+
+## Run locally
+
+Python 3.12 is recommended.
+
+```bash
+python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
 uvicorn app.main:app --reload
 ```
 
-Endpoints:
-
-- `/` — research terminal
-- `/health` — runtime/capability health
-- `/api/state` — current market, paper, and observer state
-- `/api/analytics` — research analytics
-- `/api/settings` — runtime settings and implementation/limitation metadata
-- `/api/freqtrade` — read-only Freqtrade observer state and technical opportunities
-
-## Tests and CI
-
-Run locally:
-
-```bash
-pytest -q
-```
-
-GitHub Actions runs the complete pytest suite on pushes and pull requests using Python 3.12.
-
-Coverage includes signal interpretation/grounding, Threads normalization, futures market behavior, indicators, viability, execution-plan geometry, independent paper lots, exits, funding, analytics, execution policy/router, Freqtrade pair mapping, technical assessment, independent Freqtrade opportunity semantics, and companion safety defaults.
-
-## Current safeguards
-
-- No live executor exists.
-- Raeved's Binance access is public/read-only market data.
-- Raeved's Freqtrade client exposes no order method.
-- The companion Freqtrade config is `dry_run=true`.
-- The companion strategy rejects entries by default through `RAEVED_FREQTRADE_OBSERVATION_ONLY=true`.
-- Freqtrade REST is published to localhost only by the bundled Compose file.
-- `force_entry_enable=false` in the companion config.
-- Freqtrade credentials are environment-only; no credentials are committed.
-- Freqtrade `adjust` proposals are not auto-applied.
-- Freqtrade conflict gating is disabled by default.
-- The AI does not choose Raeved position size or local leverage.
-- Source-advertised leverage is never copied automatically.
-- Source quality and market viability are independent gates.
-- Final execution plans require minimum weighted R:R.
-- Image-derived execution is disabled by default.
-- Daily-loss circuit breaker blocks new paper capital after the threshold is reached.
-- Paper state mutations are transactionally persisted with account state.
-- Unknown futures contracts are verified before use.
-- A Freqtrade-originated opportunity does not require an equivalent Raeved position or social signal.
-
-## Known limitations / next integration work
-
-- `ExecutionIntent` does not yet have its own durable intent/event journal. External execution requires persisted idempotency and reconciliation states.
-- Active unfilled Raeved candidates are not reconstructed after restart.
-- Freqtrade-only opportunities are currently current-state observations, not a durable historical opportunity journal.
-- The paper liquidation model is deliberately approximate rather than Binance bracket-exact.
-- Paper funding accounting is research-oriented and should not be treated as exchange-ledger truth.
-- Freqtrade Entry/SL adjustment is proposal-only; no automatic geometry rewrite or risk-to-stop resize occurs yet.
-- Freqtrade dry-run execution and actual-fill re-anchoring are not enabled yet.
-- No live or authenticated exchange execution should be enabled until dry-run/shadow evidence and operational safety gates justify it.
-
-## Planned Freqtrade progression
+Open:
 
 ```text
-1. Raeved execution intent/router foundation                done
-2. Freqtrade read-only technical assessment                 done
-3. Independent Freqtrade opportunity observation            done
-4. Observation-only companion strategy/service              done
-5. Durable external intent/opportunity journal               next
-6. Freqtrade dry-run execution + reconciliation
-7. actual-fill plan re-anchoring
-8. bounded Entry/SL adjustment + risk-to-stop resizing
-9. only then consider tightly limited live execution
+http://127.0.0.1:8000
 ```
 
-Both systems remain valid opportunity generators:
+## Docker
 
-- Raeved-originated opportunity → Freqtrade provides a technical second opinion and can propose bounded Entry/SL improvements for later evaluation.
-- Freqtrade-originated opportunity → absence of an equivalent Raeved position remains neutral/eligible; Raeved social evidence is additional context, not a mandatory approval stamp.
+```bash
+docker build -t raeved-signal-intelligence .
+docker run --rm -p 8000:8000 --env-file .env -v "$(pwd)/data:/app/data" raeved-signal-intelligence
+```
+
+## Active application modules
+
+```text
+app/
+├── ai.py          DeepSeek interpretation + deterministic grounding
+├── analytics.py   post-signal Binance outcome sampling
+├── classifier.py  deterministic A-E classification
+├── config.py      runtime/environment configuration
+├── dashboard.py   class tabs, manual journal, statistics and settings UI
+├── main.py        FastAPI orchestration and APIs
+├── market.py      read-only Binance USD-M mark-price data
+├── models.py      application data models
+├── social.py      Threads ingestion
+├── store.py       SQLite persistence
+└── vision.py      Gemini extraction for attached Threads screenshots/images
+```
+
+## Design boundaries
+
+The following are intentionally outside this branch's application scope:
+
+- automatic order placement
+- paper execution
+- Freqtrade integration
+- execution routing/policy
+- automatic position sizing
+- adaptive or generated Entry/TP/SL plans
+- market viability gates that reject source signals
+- using Binance prices to replace missing source-authored trade levels
+
+Raeved observes, structures, groups, journals and measures signals. Trading decisions and actual order execution remain external and manual.
