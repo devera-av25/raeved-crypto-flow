@@ -89,16 +89,24 @@ class OutcomeTracker:
                 baseline_price = float(row['baseline_price'])
             except (KeyError, TypeError, ValueError):
                 continue
+
             pending = {
-                label for label, _seconds in [(label, seconds) for seconds, label in OUTCOME_WINDOWS]
+                label
+                for _seconds, label in OUTCOME_WINDOWS
                 if row.get(f'price_{label}') is None
             }
             if not pending:
                 continue
+
             task = asyncio.create_task(
                 self._sample_windows(
-                    int(row['signal_id']), str(row['symbol']), str(row['direction']),
-                    baseline_price, baseline_at, pending, recovering=True,
+                    int(row['signal_id']),
+                    str(row['symbol']),
+                    str(row['direction']),
+                    baseline_price,
+                    baseline_at,
+                    pending,
+                    recovering=True,
                 ),
                 name=f"outcome-resume-{row['signal_id']}",
             )
