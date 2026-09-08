@@ -59,7 +59,10 @@ class GeminiImageExtractor:
             'side_price_shorthand, market_now, trigger, none. Preserve continuous entry ranges using '
             'entry_low and entry_high and use entry_zone or buy_sell_zone. Preserve discrete ladder entries '
             'in entries and use entry_ladder. For LONG/SHORT NOW or market instructions with no numeric '
-            'entry use market_now and do not invent a current price. Do not infer chart lines, hidden values, '
+            'entry use market_now and do not invent a current price. '
+            'Preserve the exact numeric precision and all decimal places of all numbers as visibly written '
+            '(e.g. 0.009530, 0.000045, 123.456). Do NOT round, truncate, simplify, or approximate prices. '
+            'Do not infer chart lines, hidden values, '
             'or unsupported facts; use neutral/null/[]/none when something is not visibly written.'
         )
         payload = {
@@ -81,6 +84,10 @@ class GeminiImageExtractor:
         result.raise_for_status()
         text = result.json()['candidates'][0]['content']['parts'][0]['text']
         data = json.loads(text)
+        if isinstance(data, list):
+            data = data[0] if data and isinstance(data[0], dict) else {}
+        elif not isinstance(data, dict):
+            data = {}
 
         direction = str(data.get('direction') or 'neutral').lower()
         if direction not in {'bullish', 'bearish', 'neutral'}:

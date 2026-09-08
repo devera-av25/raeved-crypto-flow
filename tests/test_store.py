@@ -126,3 +126,51 @@ async def test_statistics_separate_signal_counts_from_manual_trades(tmp_path):
     assert stats['trades']['closed'] == 1
     assert stats['trades']['wins'] == 1
     assert stats['trades']['win_rate'] == pytest.approx(100.0)
+
+
+@pytest.mark.asyncio
+async def test_store_date_range_filtering_and_paper_trades(tmp_path):
+    store = Store(str(tmp_path / 'signals.db'))
+    await store.init()
+    signal_id = await _signal(store, username='trader1')
+
+    # Test list_signals with date bounds
+    all_sigs = await store.list_signals(hours=0)
+    assert len(all_sigs) == 1
+
+    matched_sigs = await store.list_signals(start_date='2020-01-01', end_date='2030-12-31')
+    assert len(matched_sigs) == 1
+
+    unmatched_sigs = await store.list_signals(start_date='2010-01-01', end_date='2015-01-01')
+    assert len(unmatched_sigs) == 0
+
+    # Test create and list paper trades with post info joined
+    trade_id = await store.create_paper_trade(
+        signal_id=signal_id,
+        symbol='BTCUSDT',
+        side='LONG',
+        signal_class='A',
+        leverage=5,
+        margin_usdt=10.0,
+        notional_usdt=50.0,
+        entry_price=100.0,
+        tp_price=110.0,
+        sl_price=95.0,
+        target_label='TP1',
+    )
+    assert trade_id > 0
+
+    open_paper = await store.list_paper_trades(state='open')
+    assert len(open_paper) == 1
+    assert open_paper[0]['username'] == 'trader1'
+    assert open_paper[0]['target_label'] == 'TP1'
+    assert open_paper[0]['post_text'] == 'LONG BTC entry 100 TP 110 SL 95'
+
+    # Test get_signal returns enriched post info and paper trades
+    sig = await store.get_signal(signal_id)
+    assert sig is not None
+    assert sig['post_text'] == 'LONG BTC entry 100 TP 110 SL 95'
+    pts = await store.get_paper_trades_by_signal_id(signal_id)
+    assert len(pts) == 1
+    assert pts[0]['id'] == trade_id
+

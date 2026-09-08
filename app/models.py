@@ -121,6 +121,16 @@ class RuntimeSettingsUpdate(BaseModel):
     threads_fetch_limit: int | None = Field(default=None, ge=1, le=50)
     threads_max_post_age_seconds: int | None = Field(default=None, ge=0, le=7 * 86400)
     threads_watchlist: list[str] | None = None
+    paper_trading_enabled: bool | None = None
+    paper_initial_balance: float | None = Field(default=None, gt=0)
+    paper_margin_pct: float | None = Field(default=None, gt=0, le=100)
+    paper_max_exposure_pct: float | None = Field(default=None, gt=0, le=100)
+    paper_leverage: int | None = Field(default=None, ge=1, le=50)
+    paper_max_open: int | None = Field(default=None, ge=0, le=1000)
+    paper_fee_rate_pct: float | None = Field(default=None, ge=0.0, le=5.0)
+    paper_force_tp_enabled: bool | None = None
+    paper_force_tp_pct: float | None = Field(default=None, gt=0, le=10000)
+    paper_force_tp_mode: Literal['roe', 'price'] | None = None
 
 
 class SignalStatusUpdate(BaseModel):

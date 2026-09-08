@@ -218,18 +218,24 @@ class ThreadsCliProvider:
             raise RuntimeError(self.last_error)
 
         raw = stdout.decode('utf-8', errors='replace').strip()
+        if not raw:
+            self.last_error = None
+            return []
+
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
             lines = raw.splitlines()
             start = next((i for i, line in enumerate(lines) if line.strip().startswith('[')), None)
             if start is None:
-                self.last_error = f'threads-cli returned invalid JSON for @{username}'
+                snippet = raw[:200].replace('\n', ' ')
+                self.last_error = f'threads-cli returned invalid JSON for @{username}: {snippet}'
                 raise RuntimeError(self.last_error) from exc
             try:
                 payload = json.loads('\n'.join(lines[start:]))
             except json.JSONDecodeError as nested_exc:
-                self.last_error = f'threads-cli returned invalid JSON for @{username}'
+                snippet = raw[:200].replace('\n', ' ')
+                self.last_error = f'threads-cli returned invalid JSON for @{username}: {snippet}'
                 raise RuntimeError(self.last_error) from nested_exc
 
         if not isinstance(payload, list):

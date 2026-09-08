@@ -15,6 +15,7 @@ from .config import get_settings
 from .dashboard import dashboard_html
 from .market import BinanceFuturesPriceFeed
 from .models import ManualTradeUpdate, RuntimeSettingsUpdate, Signal, SignalStatusUpdate, SocialPost
+from .paper_trader import PaperTradingEngine
 from .social import ThreadsCliProvider, ThreadsOfficialProvider
 from .store import Store
 from .vision import GeminiImageExtractor, image_evidence_text
@@ -52,7 +53,19 @@ runtime_values = {
     'threads_fetch_limit': int(settings.threads_fetch_limit),
     'threads_max_post_age_seconds': int(settings.threads_max_post_age_seconds),
     'threads_watchlist': list(settings.watchlist),
+    'paper_trading_enabled': True,
+    'paper_initial_balance': 20.0,
+    'paper_margin_pct': 5.0,
+    'paper_max_exposure_pct': 50.0,
+    'paper_leverage': 5,
+    'paper_max_open': 10,
+    'paper_fee_rate_pct': 0.05,  # Binance Futures taker fee (0.05% per side)
+    'paper_force_tp_enabled': False,
+    'paper_force_tp_pct': 10.0,
+    'paper_force_tp_mode': 'roe',
 }
+
+paper_trader = PaperTradingEngine(store, market, runtime_values)
 
 
 if settings.threads_provider.strip().lower() == 'official':
@@ -180,6 +193,10 @@ async def process_post(post: SocialPost) -> None:
             call_side,
             symbol,
         )
+        # Evaluate automatic mock paper trade
+        signal_dict = await store.get_signal(signal_id)
+        if signal_dict:
+            asyncio.create_task(paper_trader.evaluate_signal(signal_dict))
 
 
 async def _enrich_market(rows: list[dict]) -> list[dict]:
@@ -208,12 +225,14 @@ async def lifespan(_: FastAPI):
     if persisted:
         _apply_runtime_settings({key: value for key, value in persisted.items() if key in runtime_values})
     await outcomes.resume_pending()
+    await paper_trader.start()
 
     market_task = asyncio.create_task(market.run(), name='binance-market-feed')
     social_task = asyncio.create_task(social.run(process_post), name='threads-ingestion')
     try:
         yield
     finally:
+        await paper_trader.stop()
         social_task.cancel()
         market_task.cancel()
         await asyncio.gather(social_task, market_task, return_exceptions=True)
@@ -249,7 +268,9 @@ async def health() -> dict:
 
 @app.get('/api/signals')
 async def signals_api(
-    hours: int = Query(default=24, ge=0, le=24 * 365),
+    hours: int = Query(default=0, ge=0, le=24 * 3650),
+    start_date: str | None = None,
+    end_date: str | None = None,
     signal_class: str | None = Query(default=None, alias='class'),
     source: str | None = None,
     status: str | None = None,
@@ -261,12 +282,26 @@ async def signals_api(
         raise HTTPException(400, 'invalid status')
     rows = await store.list_signals(
         hours=None if hours == 0 else hours,
+        start_date=start_date,
+        end_date=end_date,
         signal_class=signal_class,
         source=source,
         status=status,
         side=side,
     )
     return {'items': await _enrich_market(rows), 'count': len(rows)}
+
+
+@app.get('/api/signals/{signal_id}')
+async def get_signal_api(signal_id: int) -> dict:
+    signal = await store.get_signal(signal_id)
+    if not signal:
+        raise HTTPException(404, 'signal not found')
+    enriched = await _enrich_market([signal])
+    sig = enriched[0]
+    paper_trades = await store.get_paper_trades_by_signal_id(signal_id)
+    sig['paper_trades'] = paper_trades
+    return sig
 
 
 @app.patch('/api/signals/{signal_id}/status')
@@ -289,13 +324,21 @@ async def update_signal_status(signal_id: int, body: SignalStatusUpdate) -> dict
 
 @app.get('/api/trades')
 async def trades_api(
-    hours: int = Query(default=720, ge=0, le=24 * 3650),
+    hours: int = Query(default=0, ge=0, le=24 * 3650),
+    start_date: str | None = None,
+    end_date: str | None = None,
     state: str | None = None,
     source: str | None = None,
 ) -> dict:
     if state and state not in {'open', 'closed'}:
         raise HTTPException(400, 'state must be open or closed')
-    rows = await store.list_trades(hours=None if hours == 0 else hours, state=state, source=source)
+    rows = await store.list_trades(
+        hours=None if hours == 0 else hours,
+        start_date=start_date,
+        end_date=end_date,
+        state=state,
+        source=source,
+    )
     return {'items': await _enrich_market(rows), 'count': len(rows)}
 
 
@@ -323,12 +366,143 @@ async def update_trade(signal_id: int, body: ManualTradeUpdate) -> dict:
     return {'ok': True, 'trade': result}
 
 
-@app.get('/api/statistics')
-async def statistics_api(
-    hours: int = Query(default=720, ge=0, le=24 * 3650),
+@app.get('/api/paper-trades')
+async def list_paper_trades_api(
+    state: str | None = None,
+    hours: int = Query(default=0, ge=0, le=24 * 3650),
+    start_date: str | None = None,
+    end_date: str | None = None,
+    source: str | None = None,
+    limit: int = Query(default=500, ge=1, le=2000),
+) -> dict:
+    if state and state not in {'open', 'closed'}:
+        raise HTTPException(400, 'state must be open or closed')
+    trades = await store.list_paper_trades(
+        state=state,
+        limit=limit,
+        hours=None if hours == 0 else hours,
+        start_date=start_date,
+        end_date=end_date,
+        source=source,
+    )
+    # Enrich open trades with live market prices and unrealized PnL
+    open_symbols = list({t['symbol'] for t in trades if t.get('state') == 'open'})
+    if open_symbols:
+        await asyncio.gather(*(market.ensure_price(sym) for sym in open_symbols))
+
+    fee_rate = paper_trader.fee_rate_pct / 100.0
+    for t in trades:
+        if t.get('state') == 'open':
+            symbol = t['symbol']
+            snapshot = market.get(symbol)
+            if snapshot and snapshot.price > 0:
+                current_price = snapshot.price
+                entry_price = t['entry_price']
+                side = t['side']
+                multiplier = 1.0 if side == 'LONG' else -1.0
+                margin = t['margin_usdt']
+                lev = t['leverage']
+                notional_entry = margin * lev
+                notional_current = notional_entry * (current_price / entry_price)
+                est_fees = (notional_entry + notional_current) * fee_rate
+
+                gross_pnl = notional_entry * (((current_price / entry_price) - 1.0) * multiplier)
+                net_live_pnl = gross_pnl - est_fees
+                net_live_return = (net_live_pnl / margin) * 100.0
+
+                t['current_price'] = current_price
+                t['live_return_pct'] = round(net_live_return, 2)
+                t['live_pnl_usdt'] = round(net_live_pnl, 4)
+                t['fees_usdt'] = round(est_fees, 4)
+            else:
+                t['current_price'] = t.get('entry_price')
+                t['live_return_pct'] = 0.0
+                t['live_pnl_usdt'] = 0.0
+                t['fees_usdt'] = 0.0
+    return {'items': trades, 'count': len(trades)}
+
+
+@app.get('/api/paper-account')
+async def paper_account_api() -> dict:
+    summary = await store.get_paper_account_summary(
+        initial_balance=paper_trader.initial_balance,
+        margin_pct=paper_trader.margin_pct,
+        max_exposure_pct=paper_trader.max_exposure_pct,
+    )
+    summary['enabled'] = paper_trader.enabled
+    summary['leverage'] = paper_trader.leverage
+    summary['margin_pct'] = paper_trader.margin_pct
+    summary['max_exposure_pct'] = paper_trader.max_exposure_pct
+    return summary
+
+
+@app.get('/api/paper-analytics')
+async def paper_analytics_api(
+    hours: int = Query(default=0, ge=0, le=24 * 3650),
+    start_date: str | None = None,
+    end_date: str | None = None,
     source: str | None = None,
 ) -> dict:
-    return await store.statistics(None if hours == 0 else hours, source=source)
+    sources = await store.get_paper_source_analytics(
+        hours=None if hours == 0 else hours,
+        start_date=start_date,
+        end_date=end_date,
+        source=source,
+    )
+    open_trades = await store.list_paper_trades(
+        state='open',
+        limit=1000,
+        hours=None if hours == 0 else hours,
+        start_date=start_date,
+        end_date=end_date,
+        source=source,
+    )
+    fee_rate = paper_trader.fee_rate_pct / 100.0
+    author_unrealized: dict[str, float] = {}
+    for t in open_trades:
+        sym = t.get('symbol')
+        snapshot = market.get(sym) if sym else None
+        cur_price = snapshot.price if snapshot and snapshot.price > 0 else None
+        entry_price = t.get('entry_price')
+        if cur_price and entry_price and entry_price > 0:
+            multiplier = 1.0 if t.get('side') == 'LONG' else -1.0
+            margin = t['margin_usdt']
+            lev = t['leverage']
+            notional_entry = margin * lev
+            notional_current = notional_entry * (cur_price / entry_price)
+            est_fees = (notional_entry + notional_current) * fee_rate
+            gross_pnl = notional_entry * (((cur_price / entry_price) - 1.0) * multiplier)
+            net_live_pnl = gross_pnl - est_fees
+            u = (t.get('username') or '').lower()
+            author_unrealized[u] = author_unrealized.get(u, 0.0) + net_live_pnl
+
+    for s in sources:
+        u = (s.get('username') or '').lower()
+        s['unrealized_pnl'] = round(author_unrealized.get(u, 0.0), 4)
+    return {'sources': sources, 'count': len(sources)}
+
+
+@app.post('/api/paper-trades/{trade_id}/close')
+async def close_paper_trade_api(trade_id: int) -> dict:
+    closed = await paper_trader.close_trade(trade_id, reason='manual')
+    if not closed:
+        raise HTTPException(404, 'open paper trade not found or failed to close')
+    return {'ok': True, 'trade': closed}
+
+
+@app.get('/api/statistics')
+async def statistics_api(
+    hours: int = Query(default=0, ge=0, le=24 * 3650),
+    start_date: str | None = None,
+    end_date: str | None = None,
+    source: str | None = None,
+) -> dict:
+    return await store.statistics(
+        None if hours == 0 else hours,
+        source=source,
+        start_date=start_date,
+        end_date=end_date,
+    )
 
 
 @app.get('/api/settings')
@@ -351,4 +525,8 @@ async def update_runtime_settings_api(body: RuntimeSettingsUpdate) -> dict:
         return dict(runtime_values)
     _apply_runtime_settings(updates)
     await store.save_runtime_settings(updates)
+    if 'paper_force_tp_enabled' in updates or 'paper_force_tp_pct' in updates or 'paper_force_tp_mode' in updates:
+        asyncio.create_task(paper_trader.check_open_trades())
+    if 'paper_max_open' in updates or 'paper_trading_enabled' in updates or 'paper_max_exposure_pct' in updates:
+        asyncio.create_task(paper_trader.scan_candidate_signals())
     return dict(runtime_values)

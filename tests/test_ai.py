@@ -106,3 +106,66 @@ def test_complete_price_geometry_can_infer_short_direction():
     inferred = infer_direction_from_trade_plan(analysis)
     assert inferred.direction == 'bearish'
     assert inferred.requires_verification is False
+
+
+def test_hybrid_immediate_numeric_entry_is_grounded():
+    post = _post('📈Long #MUBARAK\n⚡️Entry: now - 0.0297\n❌SL: 0.02864\n💵TP : 0.0321 - 0.0338 - 0.035511')
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['MUBARAK'],
+        event_type='new_trade_setup',
+        direction='bullish',
+        trade_plan=TradePlanExtraction(
+            entry_low=0.0297,
+            entry_high=0.0297,
+            entry_kind='explicit_entry',
+            targets=[0.0321, 0.0338, 0.035511],
+            stop_loss=0.02864,
+        ),
+    )
+    grounded = ground_trade_plan(ground_analysis_assets(analysis, post), post)
+    assert grounded.assets == ['MUBARAK']
+    assert grounded.trade_plan.entry_low == 0.0297
+    assert grounded.trade_plan.entry_high == 0.0297
+    assert grounded.trade_plan.entry_kind == 'explicit_entry'
+    assert grounded.trade_plan.targets == [0.0321, 0.0338, 0.035511]
+    assert grounded.trade_plan.stop_loss == 0.02864
+
+
+def test_hybrid_immediate_numeric_entry_recovers_when_llm_omitted_entry():
+    post = _post('📈Long #MUBARAK\n⚡️Entry: now - 0.0297\n❌SL: 0.02864\n💵TP : 0.0321 - 0.0338 - 0.035511')
+    # Simulate LLM returning market_now or none with null entry values due to the word "now"
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['MUBARAK'],
+        event_type='new_trade_setup',
+        direction='bullish',
+        trade_plan=TradePlanExtraction(
+            entry_kind='market_now',
+            targets=[0.0321, 0.0338, 0.035511],
+            stop_loss=0.02864,
+        ),
+    )
+    grounded = ground_trade_plan(ground_analysis_assets(analysis, post), post)
+    assert grounded.trade_plan.entry_low == 0.0297
+    assert grounded.trade_plan.entry_high == 0.0297
+    assert grounded.trade_plan.entry_kind == 'explicit_entry'
+
+
+def test_multiline_market_now_is_grounded():
+    post = _post('LONG BTC\nEntry: now\nTP: 100000\nSL: 90000')
+    analysis = AIAnalysis(
+        relevant=True,
+        assets=['BTC'],
+        event_type='new_trade_setup',
+        direction='bullish',
+        trade_plan=TradePlanExtraction(
+            entry_kind='market_now',
+            targets=[100000],
+            stop_loss=90000,
+        ),
+    )
+    grounded = ground_trade_plan(ground_analysis_assets(analysis, post), post)
+    assert grounded.trade_plan.entry_kind == 'market_now'
+    assert grounded.trade_plan.entry_low is None
+

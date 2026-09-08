@@ -22,7 +22,12 @@ class BinanceFuturesPriceFeed:
         self._tasks: dict[str, asyncio.Task] = {}
         self.connected_streams: set[str] = set()
         self._running = False
-        self.client = httpx.AsyncClient(base_url=self.rest_base, timeout=5.0)
+        self.client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self.client is None or self.client.is_closed:
+            self.client = httpx.AsyncClient(base_url=self.rest_base, timeout=5.0)
+        return self.client
 
     def get(self, symbol: str) -> MarketSnapshot | None:
         return self.latest.get(symbol.lower())
@@ -41,7 +46,12 @@ class BinanceFuturesPriceFeed:
     async def refresh_price(self, symbol: str) -> MarketSnapshot | None:
         key = symbol.lower()
         try:
-            response = await self.client.get('/fapi/v1/premiumIndex', params={'symbol': symbol.upper()})
+            client = self._get_client()
+            try:
+                response = await client.get('/fapi/v1/premiumIndex', params={'symbol': symbol.upper()})
+            except RuntimeError:
+                self.client = httpx.AsyncClient(base_url=self.rest_base, timeout=5.0)
+                response = await self.client.get('/fapi/v1/premiumIndex', params={'symbol': symbol.upper()})
             if response.status_code in {400, 404}:
                 return None
             response.raise_for_status()
@@ -52,7 +62,7 @@ class BinanceFuturesPriceFeed:
                 datetime.fromtimestamp(float(event_ms) / 1000, tz=timezone.utc)
                 if event_ms is not None else datetime.now(timezone.utc)
             )
-        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        except (httpx.HTTPError, KeyError, TypeError, ValueError, RuntimeError):
             log.exception('Binance mark-price lookup failed for %s', symbol.upper())
             return None
         snapshot = MarketSnapshot(symbol=symbol.upper(), price=price, event_time=event_time)
@@ -63,16 +73,29 @@ class BinanceFuturesPriceFeed:
         target = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
         target = min(target.astimezone(timezone.utc), datetime.now(timezone.utc))
         target_ms = int(target.timestamp() * 1000)
+        client = self._get_client()
         try:
-            response = await self.client.get(
-                '/fapi/v1/aggTrades',
-                params={
-                    'symbol': symbol.upper(),
-                    'startTime': max(0, target_ms - 5000),
-                    'endTime': target_ms,
-                    'limit': 1000,
-                },
-            )
+            try:
+                response = await client.get(
+                    '/fapi/v1/aggTrades',
+                    params={
+                        'symbol': symbol.upper(),
+                        'startTime': max(0, target_ms - 5000),
+                        'endTime': target_ms,
+                        'limit': 1000,
+                    },
+                )
+            except RuntimeError:
+                client = self.client = httpx.AsyncClient(base_url=self.rest_base, timeout=5.0)
+                response = await client.get(
+                    '/fapi/v1/aggTrades',
+                    params={
+                        'symbol': symbol.upper(),
+                        'startTime': max(0, target_ms - 5000),
+                        'endTime': target_ms,
+                        'limit': 1000,
+                    },
+                )
             if response.status_code in {400, 404}:
                 return None, None
             response.raise_for_status()
@@ -95,7 +118,7 @@ class BinanceFuturesPriceFeed:
                 ), 'agg_trade_at_or_before_post'
 
             minute_start_ms = (target_ms // 60000) * 60000
-            response = await self.client.get(
+            response = await client.get(
                 '/fapi/v1/markPriceKlines',
                 params={
                     'symbol': symbol.upper(), 'interval': '1m',
@@ -185,4 +208,5 @@ class BinanceFuturesPriceFeed:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
         self.connected_streams.clear()
-        await self.client.aclose()
+        if self.client and not self.client.is_closed:
+            await self.client.aclose()

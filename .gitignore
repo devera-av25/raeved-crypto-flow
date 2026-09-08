@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 *.pyc
 data/*.db
+data/*.bak
+data/*.db*
 .DS_Store
 raeved.local.pem
 raeved.local-key.pem

@@ -20,6 +20,17 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _normalize_iso_bound(dt_str: str | None, is_end: bool = False) -> str | None:
+    if not dt_str:
+        return None
+    s = str(dt_str).strip()
+    if not s:
+        return None
+    if len(s) == 10 and s[4] == '-' and s[7] == '-':
+        return f'{s}T23:59:59.999999+00:00' if is_end else f'{s}T00:00:00+00:00'
+    return s
+
+
 def _json(value) -> str:
     return json.dumps(value, separators=(',', ':'), default=str)
 
@@ -153,12 +164,44 @@ class Store:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS paper_trades (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    signal_id INTEGER NOT NULL,
+                    symbol TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    signal_class TEXT NOT NULL,
+                    leverage INTEGER NOT NULL,
+                    margin_usdt REAL NOT NULL,
+                    notional_usdt REAL NOT NULL,
+                    entry_price REAL NOT NULL,
+                    tp_price REAL,
+                    sl_price REAL,
+                    target_label TEXT,
+                    state TEXT NOT NULL,
+                    current_price REAL,
+                    close_price REAL,
+                    close_reason TEXT,
+                    return_pct REAL,
+                    pnl_usdt REAL,
+                    opened_at TEXT NOT NULL,
+                    closed_at TEXT,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(signal_id) REFERENCES classified_signals(id) ON DELETE CASCADE
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_classified_created ON classified_signals(post_created_at);
                 CREATE INDEX IF NOT EXISTS idx_classified_class ON classified_signals(signal_class);
                 CREATE INDEX IF NOT EXISTS idx_classified_source ON classified_signals(username);
                 CREATE INDEX IF NOT EXISTS idx_classified_status ON classified_signals(review_status);
                 CREATE INDEX IF NOT EXISTS idx_manual_state ON manual_trades(state);
+                CREATE INDEX IF NOT EXISTS idx_paper_state ON paper_trades(state);
+                CREATE INDEX IF NOT EXISTS idx_paper_signal ON paper_trades(signal_id);
+                CREATE INDEX IF NOT EXISTS idx_paper_symbol ON paper_trades(symbol);
             ''')
+            try:
+                await db.execute('ALTER TABLE paper_trades ADD COLUMN target_label TEXT')
+            except Exception:
+                pass
             await db.commit()
         finally:
             await db.close()
@@ -284,7 +327,15 @@ class Store:
         db = await self._connect()
         try:
             row = await (await db.execute(
-                'SELECT * FROM classified_signals WHERE id=?', (signal_id,)
+                '''SELECT s.*, p.text AS post_text, p.media_json,
+                          t.id AS trade_id, t.state AS trade_state,
+                          t.traded_at, t.open_price, t.closed_at, t.close_price,
+                          t.close_reason, t.return_pct
+                   FROM classified_signals s
+                   LEFT JOIN posts p ON p.id=s.post_id
+                   LEFT JOIN manual_trades t ON t.signal_id=s.id
+                   WHERE s.id=?''',
+                (signal_id,),
             )).fetchone()
             return self._signal_row(row) if row else None
         finally:
@@ -294,6 +345,8 @@ class Store:
         self,
         *,
         hours: int | None = 24,
+        start_date: str | None = None,
+        end_date: str | None = None,
         signal_class: str | None = None,
         source: str | None = None,
         status: str | None = None,
@@ -302,7 +355,14 @@ class Store:
     ) -> list[dict]:
         clauses: list[str] = []
         params: list = []
-        if hours is not None and hours > 0:
+        if start_date or end_date:
+            if start_date:
+                clauses.append('s.post_created_at >= ?')
+                params.append(_normalize_iso_bound(start_date, is_end=False))
+            if end_date:
+                clauses.append('s.post_created_at <= ?')
+                params.append(_normalize_iso_bound(end_date, is_end=True))
+        elif hours is not None and hours > 0:
             clauses.append('s.post_created_at >= ?')
             params.append((_utcnow() - timedelta(hours=hours)).isoformat())
         if signal_class:
@@ -323,10 +383,12 @@ class Store:
         db = await self._connect()
         try:
             rows = await (await db.execute(
-                f'''SELECT s.*, t.id AS trade_id, t.state AS trade_state,
+                f'''SELECT s.*, p.text AS post_text, p.media_json,
+                           t.id AS trade_id, t.state AS trade_state,
                            t.traded_at, t.open_price, t.closed_at, t.close_price,
                            t.close_reason, t.return_pct
                     FROM classified_signals s
+                    LEFT JOIN posts p ON p.id=s.post_id
                     LEFT JOIN manual_trades t ON t.signal_id=s.id
                     {where}
                     ORDER BY s.post_created_at DESC, s.id DESC
@@ -384,13 +446,22 @@ class Store:
         self,
         *,
         hours: int | None = 720,
+        start_date: str | None = None,
+        end_date: str | None = None,
         state: str | None = None,
         source: str | None = None,
         limit: int = 2000,
     ) -> list[dict]:
         clauses: list[str] = []
         params: list = []
-        if hours is not None and hours > 0:
+        if start_date or end_date:
+            if start_date:
+                clauses.append('t.traded_at >= ?')
+                params.append(_normalize_iso_bound(start_date, is_end=False))
+            if end_date:
+                clauses.append('t.traded_at <= ?')
+                params.append(_normalize_iso_bound(end_date, is_end=True))
+        elif hours is not None and hours > 0:
             clauses.append('t.traded_at >= ?')
             params.append((_utcnow() - timedelta(hours=hours)).isoformat())
         if state:
@@ -406,9 +477,11 @@ class Store:
             rows = await (await db.execute(
                 f'''SELECT t.*, s.username, s.symbol, s.side, s.signal_class,
                            s.entry_kind, s.entries_json, s.entry_low, s.entry_high,
-                           s.targets_json, s.stop_loss, s.post_url, s.post_created_at
+                           s.targets_json, s.stop_loss, s.post_url, s.post_created_at,
+                           p.text AS post_text, p.media_json
                     FROM manual_trades t
                     JOIN classified_signals s ON s.id=t.signal_id
+                    LEFT JOIN posts p ON p.id=s.post_id
                     {where}
                     ORDER BY t.traded_at DESC
                     LIMIT ?''',
@@ -419,6 +492,7 @@ class Store:
                 item = dict(row)
                 item['entries'] = _decode(item.pop('entries_json', None), [])
                 item['targets'] = _decode(item.pop('targets_json', None), [])
+                item['media'] = _decode(item.pop('media_json', None), [])
                 result.append(item)
             return result
         finally:
@@ -554,10 +628,23 @@ class Store:
         finally:
             await db.close()
 
-    async def statistics(self, hours: int | None = 720, source: str | None = None) -> dict:
+    async def statistics(
+        self,
+        hours: int | None = 720,
+        source: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict:
         signal_clauses: list[str] = []
         signal_params: list = []
-        if hours is not None and hours > 0:
+        if start_date or end_date:
+            if start_date:
+                signal_clauses.append('s.post_created_at >= ?')
+                signal_params.append(_normalize_iso_bound(start_date, is_end=False))
+            if end_date:
+                signal_clauses.append('s.post_created_at <= ?')
+                signal_params.append(_normalize_iso_bound(end_date, is_end=True))
+        elif hours is not None and hours > 0:
             signal_clauses.append('s.post_created_at >= ?')
             signal_params.append((_utcnow() - timedelta(hours=hours)).isoformat())
         if source:
@@ -567,7 +654,14 @@ class Store:
 
         trade_clauses: list[str] = []
         trade_params: list = []
-        if hours is not None and hours > 0:
+        if start_date or end_date:
+            if start_date:
+                trade_clauses.append('t.traded_at >= ?')
+                trade_params.append(_normalize_iso_bound(start_date, is_end=False))
+            if end_date:
+                trade_clauses.append('t.traded_at <= ?')
+                trade_params.append(_normalize_iso_bound(end_date, is_end=True))
+        elif hours is not None and hours > 0:
             trade_clauses.append('t.traded_at >= ?')
             trade_params.append((_utcnow() - timedelta(hours=hours)).isoformat())
         if source:
@@ -667,5 +761,280 @@ class Store:
         item['targets'] = _decode(item.pop('targets_json', None), [])
         item['analysis'] = _decode(item.pop('analysis_json', None), {})
         item['evidence'] = _decode(item.pop('evidence_json', None), {})
+        item['media'] = _decode(item.pop('media_json', None), [])
         item['requires_verification'] = bool(item.get('requires_verification'))
         return item
+
+    async def create_paper_trade(
+        self,
+        *,
+        signal_id: int,
+        symbol: str,
+        side: str,
+        signal_class: str,
+        leverage: int,
+        margin_usdt: float,
+        notional_usdt: float,
+        entry_price: float,
+        tp_price: float | None = None,
+        sl_price: float | None = None,
+        target_label: str | None = None,
+    ) -> int:
+        db = await self._connect()
+        try:
+            now = _utcnow().isoformat()
+            cur = await db.execute(
+                '''INSERT INTO paper_trades
+                   (signal_id, symbol, side, signal_class, leverage, margin_usdt,
+                    notional_usdt, entry_price, tp_price, sl_price, target_label, state,
+                    current_price, opened_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)''',
+                (
+                    signal_id,
+                    symbol.upper(),
+                    side.upper(),
+                    signal_class.upper(),
+                    int(leverage),
+                    float(margin_usdt),
+                    float(notional_usdt),
+                    float(entry_price),
+                    float(tp_price) if tp_price is not None else None,
+                    float(sl_price) if sl_price is not None else None,
+                    str(target_label) if target_label else None,
+                    float(entry_price),
+                    now,
+                    now,
+                ),
+            )
+            await db.commit()
+            return int(cur.lastrowid)
+        finally:
+            await db.close()
+
+    async def get_paper_trade_by_signal_id(self, signal_id: int) -> dict | None:
+        db = await self._connect()
+        try:
+            row = await (await db.execute('SELECT * FROM paper_trades WHERE signal_id = ? ORDER BY id ASC LIMIT 1', (signal_id,))).fetchone()
+            return dict(row) if row else None
+        finally:
+            await db.close()
+
+    async def get_paper_trades_by_signal_id(self, signal_id: int) -> list[dict]:
+        db = await self._connect()
+        try:
+            rows = await (await db.execute('SELECT * FROM paper_trades WHERE signal_id = ? ORDER BY id ASC', (signal_id,))).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            await db.close()
+
+    async def get_open_paper_trades(self) -> list[dict]:
+        db = await self._connect()
+        try:
+            rows = await (await db.execute(
+                'SELECT * FROM paper_trades WHERE state = "open" ORDER BY opened_at DESC'
+            )).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            await db.close()
+
+    async def list_paper_trades(
+        self,
+        state: str | None = None,
+        limit: int = 200,
+        hours: int | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        source: str | None = None,
+    ) -> list[dict]:
+        db = await self._connect()
+        try:
+            clauses = []
+            params = []
+            if state:
+                clauses.append('p.state = ?')
+                params.append(state)
+            if start_date or end_date:
+                if start_date:
+                    clauses.append('p.opened_at >= ?')
+                    params.append(_normalize_iso_bound(start_date, is_end=False))
+                if end_date:
+                    clauses.append('p.opened_at <= ?')
+                    params.append(_normalize_iso_bound(end_date, is_end=True))
+            elif hours is not None and hours > 0:
+                clauses.append('p.opened_at >= ?')
+                params.append((_utcnow() - timedelta(hours=hours)).isoformat())
+            if source:
+                clauses.append('LOWER(s.username) = LOWER(?)')
+                params.append(source.lstrip('@'))
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ''
+            params.append(max(1, min(int(limit), 5000)))
+            rows = await (await db.execute(
+                f'''SELECT p.*, s.username, s.post_url, s.post_created_at,
+                           s.entry_kind, s.entries_json, s.entry_low, s.entry_high,
+                           s.targets_json, s.stop_loss,
+                           post.text AS post_text, post.media_json
+                    FROM paper_trades p
+                    LEFT JOIN classified_signals s ON s.id = p.signal_id
+                    LEFT JOIN posts post ON post.id = s.post_id
+                    {where}
+                    ORDER BY p.id DESC
+                    LIMIT ?''',
+                params,
+            )).fetchall()
+            result = []
+            for row in rows:
+                item = dict(row)
+                item['entries'] = _decode(item.pop('entries_json', None), [])
+                item['targets'] = _decode(item.pop('targets_json', None), [])
+                item['media'] = _decode(item.pop('media_json', None), [])
+                result.append(item)
+            return result
+        finally:
+            await db.close()
+
+    async def close_paper_trade(
+        self,
+        trade_id: int,
+        *,
+        close_price: float,
+        close_reason: str,
+        return_pct: float,
+        pnl_usdt: float,
+    ) -> bool:
+        db = await self._connect()
+        try:
+            now = _utcnow().isoformat()
+            cur = await db.execute(
+                '''UPDATE paper_trades
+                   SET state = 'closed',
+                       close_price = ?,
+                       close_reason = ?,
+                       return_pct = ?,
+                       pnl_usdt = ?,
+                       closed_at = ?
+                   WHERE id = ? AND state = 'open' ''',
+                (
+                    float(close_price),
+                    str(close_reason),
+                    float(return_pct),
+                    float(pnl_usdt),
+                    now,
+                    int(trade_id),
+                ),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+        finally:
+            await db.close()
+
+    async def get_paper_account_summary(
+        self,
+        initial_balance: float = 20.0,
+        margin_pct: float = 5.0,
+        max_exposure_pct: float = 50.0,
+    ) -> dict:
+        db = await self._connect()
+        try:
+            closed_stats = await (await db.execute(
+                '''SELECT COUNT(*) as total_closed,
+                          COALESCE(SUM(CASE WHEN pnl_usdt > 0 THEN 1 ELSE 0 END), 0) as wins,
+                          COALESCE(SUM(pnl_usdt), 0.0) as realized_pnl,
+                          COALESCE(AVG(return_pct), 0.0) as avg_return
+                   FROM paper_trades
+                   WHERE state = 'closed' '''
+            )).fetchone()
+
+            open_stats = await (await db.execute(
+                '''SELECT COUNT(*) as total_open,
+                          COALESCE(SUM(margin_usdt), 0.0) as locked_margin
+                   FROM paper_trades
+                   WHERE state = 'open' '''
+            )).fetchone()
+
+            total_closed = int(closed_stats['total_closed'] or 0)
+            wins = int(closed_stats['wins'] or 0)
+            realized_pnl = round(float(closed_stats['realized_pnl'] or 0.0), 4)
+            avg_return = round(float(closed_stats['avg_return'] or 0.0), 2)
+            win_rate = round((wins / total_closed * 100.0), 1) if total_closed else None
+
+            total_open = int(open_stats['total_open'] or 0)
+            locked_margin = round(float(open_stats['locked_margin'] or 0.0), 2)
+
+            current_balance = max(0.0, round(initial_balance + realized_pnl, 4))
+            max_exposure_amount = round(current_balance * (max_exposure_pct / 100.0), 2)
+            available_margin = max(0.0, round(max_exposure_amount - locked_margin, 2))
+            next_trade_margin = max(0.1, min(available_margin, round(current_balance * (margin_pct / 100.0), 2))) if available_margin >= 0.1 else 0.0
+
+            return {
+                'initial_balance': initial_balance,
+                'current_balance': current_balance,
+                'realized_pnl': realized_pnl,
+                'locked_margin': locked_margin,
+                'max_exposure_amount': max_exposure_amount,
+                'available_margin': available_margin,
+                'next_trade_margin': next_trade_margin,
+                'total_open': total_open,
+                'total_closed': total_closed,
+                'wins': wins,
+                'win_rate': win_rate,
+                'avg_return': avg_return,
+            }
+        finally:
+            await db.close()
+
+    async def get_paper_source_analytics(
+        self,
+        hours: int | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        source: str | None = None,
+    ) -> list[dict]:
+        """Aggregate paper trade profitability and win rates grouped by signal provider (author)."""
+        clauses = []
+        params = []
+        if start_date or end_date:
+            if start_date:
+                clauses.append('p.opened_at >= ?')
+                params.append(_normalize_iso_bound(start_date, is_end=False))
+            if end_date:
+                clauses.append('p.opened_at <= ?')
+                params.append(_normalize_iso_bound(end_date, is_end=True))
+        elif hours is not None and hours > 0:
+            clauses.append('p.opened_at >= ?')
+            params.append((_utcnow() - timedelta(hours=hours)).isoformat())
+        if source:
+            clauses.append('LOWER(s.username) = LOWER(?)')
+            params.append(source.lstrip('@'))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ''
+        db = await self._connect()
+        try:
+            rows = await (await db.execute(
+                f'''SELECT s.username,
+                          COUNT(*) as total_trades,
+                          SUM(CASE WHEN p.state = 'open' THEN 1 ELSE 0 END) as open_trades,
+                          SUM(CASE WHEN p.state = 'closed' THEN 1 ELSE 0 END) as closed_trades,
+                          SUM(CASE WHEN p.state = 'closed' AND p.pnl_usdt > 0 THEN 1 ELSE 0 END) as wins,
+                          SUM(CASE WHEN p.state = 'closed' AND p.pnl_usdt <= 0 THEN 1 ELSE 0 END) as losses,
+                          COALESCE(SUM(CASE WHEN p.state = 'closed' THEN p.pnl_usdt ELSE 0 END), 0.0) as realized_pnl,
+                          COALESCE(AVG(CASE WHEN p.state = 'closed' THEN p.return_pct ELSE NULL END), 0.0) as avg_return
+                   FROM paper_trades p
+                   JOIN classified_signals s ON s.id = p.signal_id
+                   {where}
+                   GROUP BY s.username
+                   ORDER BY realized_pnl DESC, total_trades DESC''',
+                params,
+            )).fetchall()
+
+            result = []
+            for r in rows:
+                item = dict(r)
+                closed = int(item['closed_trades'] or 0)
+                wins = int(item['wins'] or 0)
+                item['win_rate'] = round((wins / closed * 100.0), 1) if closed > 0 else None
+                item['realized_pnl'] = round(float(item['realized_pnl'] or 0.0), 4)
+                item['avg_return'] = round(float(item['avg_return'] or 0.0), 2)
+                result.append(item)
+            return result
+        finally:
+            await db.close()
+

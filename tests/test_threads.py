@@ -86,3 +86,22 @@ def test_cli_age_filter_can_be_disabled():
         now=datetime(2026, 9, 4, tzinfo=timezone.utc),
     )
     assert len(posts) == 1
+
+
+@pytest.mark.asyncio
+async def test_cli_fetch_recent_empty_output_returns_empty_list(monkeypatch):
+    provider = ThreadsCliProvider('th', ['emptyuser'])
+
+    class DummyProcess:
+        returncode = 0
+        async def communicate(self):
+            return (b'', b'[th] walking posts for emptyuser\n')
+
+    async def fake_subprocess_exec(*args, **kwargs):
+        return DummyProcess()
+
+    monkeypatch.setattr('asyncio.create_subprocess_exec', fake_subprocess_exec)
+    posts = await provider.fetch_recent('emptyuser')
+    assert posts == []
+    assert provider.last_error is None
+

@@ -64,12 +64,14 @@ DIRECTION:
 TRADE PLAN:
 - assets may contain only assets explicitly present in Threads text or the image-evidence block.
 - Never invent asset, entry, target, stop, leverage or margin mode.
+- Preserve the exact numeric precision and all decimal places of all numbers as written (e.g. 0.009530, 0.008830, 0.000045, 123.456). NEVER round, truncate, simplify, or approximate prices, entries, targets, or stop losses.
 - Decimal commas are valid decimal notation when context supports it: 0,0476 -> 0.0476.
 - entries is only for discrete scale-in/ladder entries. Preserve authored order. For a ladder use entry_kind="entry_ladder" and entry_low/high as the min/max envelope.
 - For one exact entry use entry_low=entry_high and an appropriate exact entry_kind.
 - For a continuous range/zone use entry_low and entry_high and entry_kind="entry_zone" or "buy_sell_zone".
 - Side-price shorthand such as "LONG BTC: 60400" is an entry with entry_kind="side_price_shorthand".
 - Immediate calls such as "LONG BTC NOW", "SHORT ETH now" or "BUY SOL AT MARKET" have no numeric source entry: entries=[], entry_low=null, entry_high=null, entry_kind="market_now". Never insert a current market price.
+- Hybrid immediate + numeric entry lines such as "Entry: now - 0.0297", "Entry: 0.0297 - now", or "Entry: CMP - 0.0297" provide an authored numeric level: extract the numeric price as entry_low=entry_high=0.0297 and entry_kind="explicit_entry". Do NOT drop the numeric price or treat it as market_now with null entry.
 - "above"/"below" breakout levels are triggers, not ordinary entries; use entry_kind="trigger" only when clearly described as a trigger.
 - TP/target values go only in targets. SL/stop values go only in stop_loss.
 - Source leverage and cross/isolated are metadata only.
@@ -87,6 +89,7 @@ Examples:
 7. "I told you to long BTC" -> prior_signal_reference, not new.
 8. "I told you to long BTC — LONG BTC AGAIN NOW" -> fresh signal because the second clause is independent.
 9. Image evidence from the same Threads post says LONG ETH, ENTRY ZONE 4420-4450, TP 4250, SL 4510 -> use those visible source facts even if the caption only says "ETH setup below".
+10. "Long #MUBARAK | Entry: now - 0.0297 | SL: 0.02864 | TP: 0.0321" -> new_trade_setup, MUBARAK bullish, exact source entry 0.0297.
 '''
 
 ASSET_ALIASES = {
@@ -104,7 +107,7 @@ CANONICAL_ASSET_NAMES = {
 NUMBER_PATTERN = re.compile(r'(?<![A-Za-z0-9])\$?(\d(?:[\d.,]*\d)?)(?![A-Za-z0-9])')
 LEVERAGE_PATTERN = re.compile(r'(?<![\d.,])(\d+(?:[.,]\d+)?)\s*[xX]\b')
 ENTRY_WORDS = re.compile(r'\b(?:entry|buy\s*zone|sell\s*zone|long\s*zone|short\s*zone)\b', re.IGNORECASE)
-IMMEDIATE_ENTRY_WORDS = re.compile(r'\b(?:now|right\s+now|at\s+market|market\s+now)\b', re.IGNORECASE)
+IMMEDIATE_ENTRY_WORDS = re.compile(r'\b(?:now|right\s+now|market|at\s+market|market\s+now|cmp)\b', re.IGNORECASE)
 EXCLUDE_SHORTHAND_WORDS = re.compile(r'\b(?:target|targets|tp\d*|take[-\s]?profit|stop|stoploss|stop[-\s]?loss|sl|leverage)\b', re.IGNORECASE)
 SECTION_STOP_WORDS = re.compile(r'\b(?:target|targets|tp\d*|take[-\s]?profit|stop|stoploss|stop[-\s]?loss|sl|leverage|margin)\b', re.IGNORECASE)
 TARGET_WORDS = re.compile(r'\b(?:target|targets|tp\d*|take[-\s]?profit)\b', re.IGNORECASE)
@@ -235,7 +238,8 @@ def _entry_section_supports_values(text: str, values: list[float]) -> bool:
 def _market_now_semantically_supported(text: str, asset: str) -> bool:
     asset_pattern = _asset_pattern(asset)
     side_pattern = re.compile(r'\b(?:long|short|buy|sell)\b', re.IGNORECASE)
-    for line in str(text or '').splitlines():
+    text_str = str(text or '')
+    for line in text_str.splitlines():
         if (
             asset_pattern.search(line)
             and side_pattern.search(line)
@@ -243,7 +247,32 @@ def _market_now_semantically_supported(text: str, asset: str) -> bool:
             and not EXCLUDE_SHORTHAND_WORDS.search(line)
         ):
             return True
+    if asset_pattern.search(text_str) and side_pattern.search(text_str):
+        for line in text_str.splitlines():
+            if (
+                ENTRY_WORDS.search(line)
+                and IMMEDIATE_ENTRY_WORDS.search(line)
+                and not EXCLUDE_SHORTHAND_WORDS.search(line)
+                and not _all_numbers(line)
+            ):
+                return True
     return False
+
+
+def _entry_section_numbers(text: str) -> list[float]:
+    numbers: list[float] = []
+    active = False
+    for line in str(text or '').splitlines():
+        if ENTRY_WORDS.search(line):
+            active = True
+        elif active and SECTION_STOP_WORDS.search(line):
+            break
+        if active:
+            for num in _all_numbers(line):
+                if num not in numbers:
+                    numbers.append(num)
+    return numbers
+
 
 
 def _labeled_values_supported(text: str, values: list[float], label: re.Pattern) -> bool:
@@ -325,7 +354,23 @@ def ground_trade_plan(analysis: AIAnalysis, post: SocialPost) -> AIAnalysis:
     if high is None and low is not None:
         high = low
 
-    if plan.entry_kind == 'market_now' and _market_now_semantically_supported(post.text, asset):
+    entry_values = [value for value in (low, high) if value is not None]
+
+    if not entries and not entry_values:
+        sec_numbers = _entry_section_numbers(post.text)
+        if len(sec_numbers) == 1:
+            low = high = sec_numbers[0]
+            entry_values = [low]
+            if plan.entry_kind in {'none', 'market_now', 'explicit_entry'}:
+                plan.entry_kind = 'explicit_entry'
+        elif len(sec_numbers) > 1:
+            entries = list(sec_numbers)
+            low, high = min(entries), max(entries)
+            entry_values = [low, high]
+            if plan.entry_kind in {'none', 'market_now', 'explicit_entry', 'entry_zone', 'entry_ladder'}:
+                plan.entry_kind = 'entry_zone'
+
+    if not entries and not entry_values and plan.entry_kind == 'market_now' and _market_now_semantically_supported(post.text, asset):
         entries = []
         low = high = None
         entry_kind = 'market_now'
@@ -333,7 +378,6 @@ def ground_trade_plan(analysis: AIAnalysis, post: SocialPost) -> AIAnalysis:
         low, high = min(entries), max(entries)
         entry_kind = 'entry_ladder' if len(entries) > 1 else 'explicit_entry'
     else:
-        entry_values = [value for value in (low, high) if value is not None]
         entry_valid = (
             bool(entry_values)
             and all(_number_present(value, numbers) for value in entry_values)
@@ -347,7 +391,7 @@ def ground_trade_plan(analysis: AIAnalysis, post: SocialPost) -> AIAnalysis:
             entry_kind = 'none'
         else:
             low, high = min(float(low), float(high)), max(float(low), float(high))
-            entry_kind = plan.entry_kind if plan.entry_kind != 'none' else 'explicit_entry'
+            entry_kind = plan.entry_kind if plan.entry_kind not in {'none', 'market_now'} else 'explicit_entry'
 
     raw_targets = []
     for value in plan.targets:
